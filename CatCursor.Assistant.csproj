@@ -9,6 +9,14 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Prompts\Guided\*.txt" LogicalName="Prompts.Guided.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Prompts\Standard\*.txt" LogicalName="Prompts.Standard.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Prompts\Freeform\*.txt" LogicalName="Prompts.Freeform.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Skills\Builtin\pet-appearance\SKILL.md" LogicalName="Skills.Builtin.pet-appearance.SKILL.md" />
+    <EmbeddedResource Include="Skills\Builtin\pet-appearance\references\colors.md" LogicalName="Skills.Builtin.pet-appearance.references.colors.md" />
+    <EmbeddedResource Include="Skills\Builtin\behavior-rules\SKILL.md" LogicalName="Skills.Builtin.behavior-rules.SKILL.md" />
+    <EmbeddedResource Include="Skills\Builtin\cursor-settings\SKILL.md" LogicalName="Skills.Builtin.cursor-settings.SKILL.md" />
+    <EmbeddedResource Include="Skills\Builtin\work-summary\SKILL.md" LogicalName="Skills.Builtin.work-summary.SKILL.md" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="System.Net.Http" />
     <Reference Include="System.Drawing" />

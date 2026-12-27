@@ -1,0 +1,63 @@
+{
+  "proposals": [
+    {
+      "id": "theme.evening.dark",
+      "text": "Сейчас вечер, а тема Windows светлая. Переключить на тёмную?",
+      "when": {
+        "timeWindow": ["19:00", "23:00"],
+        "windowsTheme": "light"
+      },
+      "action": {
+        "tool": "windows.setTheme",
+        "args": { "mode": "dark" }
+      },
+      "cooldownMinutes": 1440
+    },
+    {
+      "id": "theme.morning.light",
+      "text": "Утро, а тема Windows тёмная. Переключить на светлую?",
+      "when": {
+        "timeWindow": ["06:00", "11:00"],
+        "windowsTheme": "dark"
+      },
+      "action": {
+        "tool": "windows.setTheme",
+        "args": { "mode": "light" }
+      },
+      "cooldownMinutes": 1440
+    }
+  ],
+  "automations": [
+    {
+      "id": "theme.schedule",
+      "text": "Сделать переключение тем Windows утром и вечером автоматическим?",
+      "requires": ["theme.evening.dark", "theme.morning.light"],
+      "steps": [
+        {
+          "id": "evening",
+          "when": {
+            "timeWindow": ["19:00", "23:00"],
+            "windowsTheme": "light"
+          },
+          "action": {
+            "tool": "windows.setTheme",
+            "args": { "mode": "dark" }
+          },
+          "cooldownMinutes": 240
+        },
+        {
+          "id": "morning",
+          "when": {
+            "timeWindow": ["06:00", "11:00"],
+            "windowsTheme": "dark"
+          },
+          "action": {
+            "tool": "windows.setTheme",
+            "args": { "mode": "light" }
+          },
+          "cooldownMinutes": 240
+        }
+      ]
+    }
+  ]
+}

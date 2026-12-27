@@ -25,6 +25,8 @@ namespace CatCursor.Assistant
         public double everyMinutes { get; set; } = 5;
         public bool screenshots { get; set; } = true;
         public bool local { get; set; }
+        public string modelKey { get; set; } = "";
+        public string profileHint { get; set; } = "";
         public int parent { get; set; }
     }
 
@@ -91,12 +93,14 @@ namespace CatCursor.Assistant
                 if (args.Length > 2 && args[2] == "--dump") Console.WriteLine(AudioActivity.Dump());
                 return 0;
             }
-            string configPath = null; int parent = 0; bool once = false;
+            if (args.Length > 0 && args[0] == "--self-test") return SelfTest.Run() ? 0 : 1;
+            string configPath = null; int parent = 0; bool once = false, benchmark = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--config" && i + 1 < args.Length) configPath = args[++i];
                 else if (args[i] == "--parent" && i + 1 < args.Length) int.TryParse(args[++i], out parent);
                 else if (args[i] == "--once") once = true;
+                else if (args[i] == "--benchmark") benchmark = true;
             }
             if (string.IsNullOrEmpty(configPath)) { Console.Error.WriteLine("--config is required"); return 2; }
             Config cfg = ReadConfig(configPath, new Config());
@@ -105,11 +109,18 @@ namespace CatCursor.Assistant
             string assistantDir = Path.GetDirectoryName(cfg.wiki);
             string activityDir = Path.Combine(assistantDir, "activity");
             try { Directory.CreateDirectory(cfg.wiki); Directory.CreateDirectory(activityDir); } catch { }
+            if (benchmark)
+            {
+                ModelProfile measured = ModelProfileStore.Benchmark(cfg, assistantDir);
+                Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "modelKey", measured.modelKey }, { "promptPack", measured.promptPack }, { "scores", measured.scores }, { "source", measured.source } }));
+                return 0;
+            }
 
             var commands = new ConcurrentQueue<Dictionary<string, object>>();
             var inputThread = new Thread(() => { try { string line; while ((line = Console.ReadLine()) != null) { try { var cmd = Json.Deserialize<Dictionary<string, object>>(line); if (cmd != null) commands.Enqueue(cmd); } catch { } } } catch { } }) { IsBackground = true };
             inputThread.Start();
             string rulesPath = Path.Combine(assistantDir, "rules.json");
+            var proactive = new ProactiveEngine(assistantDir);
             DateTime rulesStamp = DateTime.MinValue; var rules = new List<HookRule>(); string lastHookSig = null;
             var pending = new List<Interval>();
             var current = new ActiveWindowInfo();
@@ -162,7 +173,7 @@ namespace CatCursor.Assistant
                 {
                     bool needsLlm = command.ContainsKey("type") && (command["type"] as string) == "ask";
                     if (needsLlm && (!loadGate.AllowsRequest || handledAsk)) heldAsks.Add(command);
-                    else { HandleCommand(cfg, command, activityDir, assistantDir); if (needsLlm) handledAsk = true; }
+                    else { HandleCommand(cfg, command, activityDir, assistantDir, proactive); if (needsLlm) handledAsk = true; }
                 }
                 foreach (var ask in heldAsks) commands.Enqueue(ask);
                 DateTime stamp = File.Exists(rulesPath) ? File.GetLastWriteTimeUtc(rulesPath) : DateTime.MinValue;
@@ -173,6 +184,7 @@ namespace CatCursor.Assistant
                     var hook = EvaluateRules(rules, current, audioPlaying);
                     string sig = hook.Signature;
                     if (sig != lastHookSig) { lastHookSig = sig; Console.WriteLine(Json.Serialize(hook.Message())); Console.Out.Flush(); }
+                    proactive.Tick(now, hook.Advice || hook.Effects, msg => { Console.WriteLine(Json.Serialize(msg)); Console.Out.Flush(); });
                 }
                 bool ready = once ? (now - started > TimeSpan.FromSeconds(2)) : (now >= nextAnalyze);
                 if (ready && !loadGate.AllowsRequest) { nextAnalyze = now.AddSeconds(5); ready = false; }
@@ -267,9 +279,16 @@ namespace CatCursor.Assistant
             catch { return ""; }
         }
 
-        static void HandleCommand(Config cfg, Dictionary<string, object> cmd, string activityDir, string assistantDir)
+        static void HandleCommand(Config cfg, Dictionary<string, object> cmd, string activityDir, string assistantDir, ProactiveEngine proactive)
         {
             string type = cmd.ContainsKey("type") ? cmd["type"] as string : null;
+            if (type == "choice")
+            {
+                string choiceId = cmd.ContainsKey("id") ? Convert.ToString(cmd["id"]) : "";
+                string choice = cmd.ContainsKey("choice") ? Convert.ToString(cmd["choice"]) : "";
+                proactive.HandleChoice(choiceId, choice, DateTime.Now);
+                return;
+            }
             if (type == "history")
             {
                 string hist = ReadRecentAdvice(assistantDir);
@@ -296,7 +315,7 @@ namespace CatCursor.Assistant
         static string ReadTodayActivity(string dir, DateTime now)
         {
             string file = Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".jsonl");
-            if (!File.Exists(file)) return "(журнал пуст)";
+            if (!File.Exists(file)) return "(log is empty)";
             var totals = new Dictionary<string, double>(); DateTime first = DateTime.MaxValue, last = DateTime.MinValue;
             try
             {
@@ -305,20 +324,20 @@ namespace CatCursor.Assistant
                     string line = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(line)) continue;
                     var r = Json.Deserialize<Dictionary<string, object>>(line); if (r == null) continue;
                     DateTime a = DateTime.Parse(Convert.ToString(r["start"])); DateTime b = DateTime.Parse(Convert.ToString(r["end"]));
-                    string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "неизвестно");
+                    string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "unknown");
                     if (b <= a) continue; double mins = (b - a).TotalMinutes;
                     if (!totals.ContainsKey(app)) totals[app] = 0; totals[app] += mins;
                     if (a < first) first = a; if (b > last) last = b;
                 }
             }
             catch { }
-            if (totals.Count == 0) return "(журнал пуст)";
-            string apps = string.Join(", ", totals.OrderByDescending(x => x.Value).Select(x => x.Key + " — " + x.Value.ToString("0.#") + " мин"));
+            if (totals.Count == 0) return "(log is empty)";
+            string apps = string.Join(", ", totals.OrderByDescending(x => x.Value).Select(x => x.Key + " — " + x.Value.ToString("0.#") + " min"));
             double total = totals.Values.Sum();
-            return "Наблюдение " + first.ToString("HH:mm") + "–" + last.ToString("HH:mm") + ", суммарно " + total.ToString("0.#") + " мин. " + apps + ".";
+            return "Observed " + first.ToString("HH:mm") + "–" + last.ToString("HH:mm") + ", total " + total.ToString("0.#") + " min. " + apps + ".";
         }
 
-        static string PostChat(Config cfg, string system, string user, int maxTokens, double temperature, string assistantDir, string label)
+        internal static string PostChat(Config cfg, string system, string user, int maxTokens, double temperature, string assistantDir, string label)
         {
             var messages = new List<object> {
                 new Dictionary<string, object> { { "role", "system" }, { "content", system } },
@@ -348,10 +367,10 @@ namespace CatCursor.Assistant
             try
             {
                 string dir = Path.Combine(assistantDir, "advice"), date = DateTime.Now.ToString("yyyy-MM-dd");
-                if (!Directory.Exists(dir)) return "(советов сегодня не было)";
+                if (!Directory.Exists(dir)) return "(no advice today)";
                 var entries = new List<string>();
                 string oldFile = Path.Combine(dir, date + ".log");
-                if (File.Exists(oldFile)) foreach (string l in File.ReadAllLines(oldFile, Encoding.UTF8)) if (!string.IsNullOrWhiteSpace(l)) entries.Add("- " + l.Trim() + " [контекст не сохранён]");
+                if (File.Exists(oldFile)) foreach (string l in File.ReadAllLines(oldFile, Encoding.UTF8)) if (!string.IsNullOrWhiteSpace(l)) entries.Add("- " + l.Trim() + " [context not saved]");
                 string file = Path.Combine(dir, date + ".jsonl");
                 if (File.Exists(file)) foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
                 {
@@ -364,14 +383,14 @@ namespace CatCursor.Assistant
                         string app = Convert.ToString(d.ContainsKey("app") ? d["app"] : "");
                         string title = Convert.ToString(d.ContainsKey("title") ? d["title"] : "");
                         string evidence = Convert.ToString(d.ContainsKey("evidence") ? d["evidence"] : "");
-                        entries.Add("- " + t + " " + a + " (окно: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; основание: " + evidence) + ")");
+                        entries.Add("- " + t + " " + a + " (window: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; evidence: " + evidence) + ")");
                     }
                     catch { entries.Add("- " + l); }
                 }
-                if (entries.Count == 0) return "(советов сегодня не было)";
+                if (entries.Count == 0) return "(no advice today)";
                 return string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15)));
             }
-            catch { return "(история советов недоступна)"; }
+            catch { return "(advice history unavailable)"; }
         }
 
         static void ResetChat(string assistantDir)
@@ -393,12 +412,12 @@ namespace CatCursor.Assistant
             try
             {
                 string file = Path.Combine(assistantDir, "chat", DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-                if (!File.Exists(file)) return "(пусто)";
+                if (!File.Exists(file)) return "(empty)";
                 string text = string.Join("\n", File.ReadAllLines(file, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).Reverse().Take(12).Reverse());
                 if (text.Length > 3000) text = text.Substring(text.Length - 3000);
-                return string.IsNullOrEmpty(text) ? "(пусто)" : text;
+                return string.IsNullOrEmpty(text) ? "(empty)" : text;
             }
-            catch { return "(пусто)"; }
+            catch { return "(empty)"; }
         }
 
         static void AppendChat(string assistantDir, string who, string text)
@@ -447,61 +466,63 @@ namespace CatCursor.Assistant
         {
             DateTime now = DateTime.Now;
             var aw = ActiveWindow.Read(); bool audio = AudioActivity.IsProcessPlaying(aw.app);
-            string facts = "Проверенные факты с часов компьютера:\nСейчас " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nТекущее окно: app=\"" + aw.app + "\", title=\"" + aw.title + "\", audioPlaying=" + audio.ToString().ToLowerInvariant() + ".\n";
+            var skills = SkillRegistry.Load(assistantDir);
+            ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, true);
+            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n"
+                + "Current window: app=\"" + aw.app + "\", title=\"" + aw.title + "\", audioPlaying=" + audio.ToString().ToLowerInvariant() + ".\n";
             string memory = ReadMemory(cfg.wiki);
             string recentAdvice = ReadRecentAdvice(assistantDir);
             string chat = ReadChatHistory(assistantDir);
             string activity = ReadTodayActivity(activityDir, now);
-            string stateText = state == null ? "(нет данных)" : Json.Serialize(state);
-            string context = facts + "\nТекущее состояние приложения (JSON):\n" + stateText
-                + "\n\nНедавние советы питомца (то, что он показывал в облачке):\n" + recentAdvice
-                + "\n\nИстория диалога с помощником:\n" + chat
-                + "\n\nПроверенная wiki:\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory)
-                + "\n\nЖурнал активности за сегодня:\n" + activity;
-            string sys, user;
+            string stateText = state == null ? "(no data)" : Json.Serialize(state);
+            string context = facts + "\nCurrent application state (JSON):\n" + stateText
+                + "\n\nRecent pet advice:\n" + recentAdvice
+                + "\n\nConversation history:\n" + chat
+                + "\n\nVerified wiki:\n" + (string.IsNullOrEmpty(memory) ? "(empty)" : memory)
+                + "\n\nToday's activity log:\n" + activity;
             if (summary)
             {
-                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из wiki, журнала активности и контекста. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь просит объяснить предыдущий совет — опирайся на блок «Недавние советы питомца» и историю диалога; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай.";
-                user = context + "\n\nЗапрос: подведи краткий итог сегодняшней работы (3–5 коротких пунктов) только по данным выше.";
+                string summarySystem = PromptAssembler.BuildSummary(profile.promptPack, skills);
+                string summaryUser = context + "\n\nRequest: summarize today's work in 3-5 short points using only the data above.";
+                string rawSummary = PostChat(cfg, summarySystem, summaryUser, profile.maxTokens, profile.temperature, assistantDir, "summary");
+                if (string.IsNullOrEmpty(rawSummary)) return null;
+                string summaryAnswer = rawSummary.Trim();
+                if (Suspect(summaryAnswer)) { Log(assistantDir, "rejected suspect summary: " + Truncate(summaryAnswer, 200)); return null; }
+                if (summaryAnswer.Length > 2400) summaryAnswer = summaryAnswer.Substring(0, 2400);
+                AppendChat(assistantDir, "Пользователь", "Подведи итог дня");
+                AppendChat(assistantDir, "Помощник", summaryAnswer);
+                return new AssistantReply { Text = summaryAnswer };
             }
-            else
+            string sys = PromptAssembler.BuildChat(profile.promptPack, skills, question, profile, out List<Skill> loaded);
+            if (loaded.Count > 0) Log(assistantDir, "skills loaded for chat: " + string.Join(",", loaded.Select(s => s.Name)));
+            string user = context + "\n\nUser message:\n" + question;
+            ParsedChatReply parsed = null; string raw = "", parseError = "";
+            for (int attempt = 0; attempt <= profile.repairRetries; attempt++)
             {
-                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из контекста и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь спрашивает о предыдущем совете или сообщении питомца — используй «Недавние советы питомца» и «Историю диалога»; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай.\nЕсли пользователь выражает пожелание к поведению питомца (например, «не мяукай, когда играет YouTube», «не показывай советы, когда я в игре»), автоматически создай одно правило-хук в поле rule. Не пиши код.\nТы также можешь менять настройки Cat Cursor и внешность питомца через поля settings и style; возвращай только изменяемые поля, не трогай остальные.\nsettings: size (36..150), opacity (0.3..1), messageSize (0.75..2.5), soundVolume (0.05..1), sounds (bool), toy (none/yarn/mouse/feather/fish/any), quietFullscreen/quietSystem/pauseBattery/pauseIdle/breakReminder/naps/hideTyping (bool), pauseAfter (1..60), breakAfter (5..180), breakReset (1..10).\nstyle: accessory (none/collar/bow/santa), accessoryColor/fur/fur2/eye/pupil/outline/inner/accent (hex RRGGBB), word (до 10 символов), pattern (solid/tabby/tuxedo/patches/points/spots), pupilSize (0.3..0.95), eyeSize (0.6..1.4), outlineWidth (0..2), chub (0.8..1.35), head (0.8..1.25), ears (0.5..1.5), tail (0.4..1.3), fluff (0.8..3).\nЕсли просят поменять шапку с красной на зелёную — верни style: {\"accessory\":\"santa\",\"accessoryColor\":\"00A651\"}.\nОтветь ТОЛЬКО JSON без markdown: {\"answer\":\"...\",\"rule\":null | {\"when\":{\"appAny\":[\"...\"],\"titleAny\":[\"...\"],\"audioPlaying\":true},\"then\":{\"muteSounds\":[\"voice-cat\"],\"muteAdvice\":false,\"hideEffects\":false},\"explanation\":\"...\"},\"settings\":null | {...},\"style\":null | {...}}\nВ when все указанные условия должны совпадать; appAny — подстроки имени процесса, titleAny — подстроки заголовка без учёта регистра, audioPlaying — true только если звук приложения реально играет; нужно хотя бы одно условие. В then разрешены только muteSounds (all, tap, tap2, roll, purr, fall, voice-cat, voice-fox, voice-bunny, voice-bear, voice-dog, voice-picture), muteAdvice (boolean), hideEffects (boolean); нужно хотя бы одно действие. Если пользователь просто задаёт вопрос, просит объяснить или изменить настройки/внешность — rule должен быть null. Если вопрос не про настройки и не про внешность — settings и style должны быть null.";
-                user = context + "\n\nСообщение пользователя:\n" + question;
+                string promptUser = attempt == 0 ? user : user + "\n\n" + PromptBook.Get(profile.promptPack, "repair");
+                raw = PostChat(cfg, sys, promptUser, profile.maxTokens, profile.temperature, assistantDir, attempt == 0 ? "ask" : "ask-repair");
+                if (string.IsNullOrEmpty(raw)) continue;
+                if (ReplyParser.TryParse(raw, profile.strictJson, out parsed, out parseError)) break;
+                parsed = null;
+                Log(assistantDir, "chat parse failed: " + parseError + ": " + Truncate(raw, 300));
             }
-            string raw = PostChat(cfg, sys, user, 700, 0.1, assistantDir, summary ? "summary" : "ask");
-            if (string.IsNullOrEmpty(raw)) return null;
-            string answer = raw.Trim(), ruleNote = "";
-            Dictionary<string, object> settingsPatch = null, stylePatch = null;
-            if (!summary)
+            if (parsed == null)
             {
-                try
-                {
-                    int a = raw.IndexOf('{'), b = raw.LastIndexOf('}');
-                    if (a >= 0 && b > a)
-                    {
-                        var d = Json.Deserialize<Dictionary<string, object>>(raw.Substring(a, b - a + 1));
-                        if (d != null && d.ContainsKey("answer") && d["answer"] is string ans)
-                        {
-                            answer = ans.Trim();
-                            if (d.ContainsKey("rule") && d["rule"] != null)
-                            {
-                                if (TrySaveRule(d["rule"], question, assistantDir, out string explanation)) ruleNote = "\n\nПравило сохранено" + (string.IsNullOrWhiteSpace(explanation) ? "." : ": " + explanation);
-                                else Log(assistantDir, "rule rejected: " + Truncate(Json.Serialize(d["rule"]), 200));
-                            }
-                            if (d.ContainsKey("settings") && d["settings"] is Dictionary<string, object> sp && sp.Count > 0) settingsPatch = sp;
-                            if (d.ContainsKey("style") && d["style"] is Dictionary<string, object> st && st.Count > 0) stylePatch = st;
-                        }
-                    }
-                }
-                catch { }
+                Log(assistantDir, "chat reply rejected after retry: " + (string.IsNullOrEmpty(raw) ? "empty reply" : parseError));
+                return new AssistantReply { Text = "Не удалось разобрать ответ помощника. Попробуй сформулировать иначе." };
             }
+            string answer = parsed.Answer, ruleNote = "";
+            if (parsed.Rule != null)
+            {
+                if (TrySaveRule(parsed.Rule, question, assistantDir, out string explanation)) ruleNote = "\n\nПравило сохранено" + (string.IsNullOrWhiteSpace(explanation) ? "." : ": " + explanation);
+                else Log(assistantDir, "rule rejected: " + Truncate(Json.Serialize(parsed.Rule), 200));
+            }
+            Dictionary<string, object> settingsPatch = parsed.Settings, stylePatch = parsed.Style;
             if (string.IsNullOrWhiteSpace(answer)) return null;
-            if (summary && Suspect(answer)) { Log(assistantDir, "rejected suspect summary: " + Truncate(answer, 200)); return null; }
             if (answer.Length > 2400) answer = answer.Substring(0, 2400);
-            AppendChat(assistantDir, "Пользователь", summary ? "Подведи итог дня" : question);
+            AppendChat(assistantDir, "Пользователь", question);
             AppendChat(assistantDir, "Помощник", answer);
-            return new AssistantReply { Text = summary ? answer : answer + ruleNote, Settings = settingsPatch, Style = stylePatch };
+            return new AssistantReply { Text = answer + ruleNote, Settings = settingsPatch, Style = stylePatch };
         }
 
         static string ReadActivities(List<Interval> list)
@@ -510,7 +531,7 @@ namespace CatCursor.Assistant
             foreach (var iv in list.Skip(Math.Max(0, list.Count - 120)))
             {
                 double mins = Math.Max(0.1, (iv.end - iv.start).TotalMinutes);
-                sb.AppendLine($"{iv.start:HH:mm}–{iv.end:HH:mm} ({mins:0.#} мин): {iv.app} — {iv.title}");
+                sb.AppendLine($"{iv.start:HH:mm}–{iv.end:HH:mm} ({mins:0.#} min): {iv.app} — {iv.title}");
             }
             return sb.ToString();
         }
@@ -565,7 +586,8 @@ namespace CatCursor.Assistant
                     bool useImage = attempt == 0 && !string.IsNullOrEmpty(shot);
                     try
                     {
-                        string body = Json.Serialize(BuildPayload(cfg, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
+                        ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, false);
+                        string body = Json.Serialize(BuildPayload(cfg, profile, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
                         var response = http.PostAsync(url, new StringContent(body, Encoding.UTF8, "application/json")).Result;
                         string text = response.Content.ReadAsStringAsync().Result;
                         if (!response.IsSuccessStatusCode) { lastError = "HTTP " + (int)response.StatusCode + ": " + Truncate(text, 300); continue; }
@@ -590,21 +612,21 @@ namespace CatCursor.Assistant
         {
             switch (d.DayOfWeek)
             {
-                case DayOfWeek.Monday: return "понедельник";
-                case DayOfWeek.Tuesday: return "вторник";
-                case DayOfWeek.Wednesday: return "среда";
-                case DayOfWeek.Thursday: return "четверг";
-                case DayOfWeek.Friday: return "пятница";
-                case DayOfWeek.Saturday: return "суббота";
-                default: return "воскресенье";
+                case DayOfWeek.Monday: return "Monday";
+                case DayOfWeek.Tuesday: return "Tuesday";
+                case DayOfWeek.Wednesday: return "Wednesday";
+                case DayOfWeek.Thursday: return "Thursday";
+                case DayOfWeek.Friday: return "Friday";
+                case DayOfWeek.Saturday: return "Saturday";
+                default: return "Sunday";
             }
         }
 
-        static Dictionary<string, object> BuildPayload(Config cfg, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes)
+        static Dictionary<string, object> BuildPayload(Config cfg, ModelProfile profile, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes)
         {
-            string system = "Ты — тихий локальный помощник, который живёт в курсоре-котике на компьютере пользователя. Ты ведёшь фактическую wiki о его работе и изредка даёшь один короткий нейтральный совет.\nПравила:\n- Опирайся только на журнал активности, блок проверенных фактов и время с часов компьютера.\n- Не выдумывай события, праздники, время суток, длительность работы и причины. Если чего-то нет в данных — не упоминай это.\n- Не называй дату праздником или кануном Нового года, не пиши про полночь, куранты, шампанское, если этого прямо нет в данных.\n- Не оценивай продуктивность, настроение и самочувствие пользователя.\n- Не повторяй прошлые советы.\n- Не советуй коммитить, править или открывать конкретный файл, если в данных нет его полного пути: если видно только имя файла, не давай такой совет.\n- Лучше пустой advice, чем догадка или общий совет.\n- В wiki — только факты: какие приложения, окна и занятия были в журнале, 1–2 предложения на русском.\n- В advice — одно короткое предложение на русском (до 140 символов) или пустая строка.\n- В evidence — какие именно факты из журнала, окна или wiki подтверждают совет; пустая строка, если advice пуст.\nОтветь ТОЛЬКО JSON без пояснений и markdown: {\"wiki\":\"...\",\"advice\":\"...\",\"evidence\":\"...\"}";
-            string facts = "Проверенные факты с часов компьютера:\nСейчас " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nНаблюдение за активностью идёт с " + first.ToString("HH:mm") + " до " + now.ToString("HH:mm") + "; в журнале суммарно " + observedMinutes.ToString("0.#") + " мин активности. Это НЕ длительность всего дня.\n";
-            string userText = facts + "\nАктивность с прошлого анализа:\n" + activity + "\n\nПроверенная wiki (только факты):\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory);
+            string system = PromptBook.Get(profile.promptPack, "analyze");
+            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nActivity was observed from " + first.ToString("HH:mm") + " to " + now.ToString("HH:mm") + "; the log contains " + observedMinutes.ToString("0.#") + " minutes of activity in total. This is NOT the duration of the whole day.\n";
+            string userText = facts + "\nActivity since the last analysis:\n" + activity + "\n\nVerified wiki (facts only):\n" + (string.IsNullOrEmpty(memory) ? "(empty)" : memory);
             object userContent;
             if (string.IsNullOrEmpty(screenshotBase64)) userContent = userText;
             else userContent = new object[] {
@@ -673,7 +695,7 @@ namespace CatCursor.Assistant
         }
 
         static string Truncate(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n));
-        static void Log(string dir, string message)
+        internal static void Log(string dir, string message)
         {
             try { File.AppendAllText(Path.Combine(dir, "assistant.log"), DateTime.Now.ToString("s") + " " + message + "\n", Encoding.UTF8); } catch { }
         }

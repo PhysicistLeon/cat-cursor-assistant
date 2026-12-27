@@ -1,0 +1,1 @@
+Summarize today's work in 3–5 brief plain-text points in the user's language. Rely only on supplied facts and do not invent missing details.

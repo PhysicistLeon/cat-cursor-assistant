@@ -1,0 +1,1 @@
+The previous reply was not a valid assistant response. Check quotes, braces, and commas. Return only one correct JSON envelope for the same request.

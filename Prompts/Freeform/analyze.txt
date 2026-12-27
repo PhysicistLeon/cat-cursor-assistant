@@ -1,0 +1,1 @@
+Write brief factual wiki notes and optionally one neutral suggestion from the supplied activity. Return JSON only: {"wiki":"...","advice":"...","evidence":"..."}. Advice is at most 140 characters or empty; support it with observed evidence. Do not invent facts or evaluations.
