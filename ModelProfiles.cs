@@ -10,6 +10,7 @@ namespace CatCursor.Assistant
     sealed class ModelProfile
     {
         public string modelKey = "";
+        public string promptVersion = "";
         public string promptPack = "standard";
         public string source = "default";
         public string migratedFrom = "";
@@ -69,6 +70,42 @@ namespace CatCursor.Assistant
             return profile;
         }
 
+        public static bool ShouldReBenchmark(ModelProfile p, bool loadGateAllows)
+        {
+            if (!loadGateAllows) return false;
+            if (p == null) return true;
+            if (!string.Equals(p.promptVersion, PromptBook.Version, StringComparison.Ordinal)) return true;
+            if (string.Equals(p.source, "hint", StringComparison.Ordinal) && (p.scores == null || p.scores.Count == 0)) return true;
+            return false;
+        }
+
+        public static ModelProfile TryBenchmarkLocal(Config cfg, string assistantDir, LoadGate loadGate)
+        {
+            ModelProfileFile file = Load(assistantDir);
+            string key = KeyFor(cfg);
+            if (!file.profiles.TryGetValue(key, out ModelProfile current) || current == null)
+            {
+                current = Default(cfg, key);
+            }
+            else Normalize(current, cfg);
+            bool allowed = loadGate != null && loadGate.AllowsRequest;
+            if (!ShouldReBenchmark(current, allowed)) return current;
+            try
+            {
+                var skills = SkillRegistry.Load(assistantDir);
+                ModelProfile result = BenchmarkRunner.Run(cfg, assistantDir, skills, file, current);
+                result.promptVersion = PromptBook.Version;
+                file.profiles[key] = result;
+                Save(assistantDir, file);
+                return result;
+            }
+            catch (Exception e)
+            {
+                Program.Log(assistantDir, "local profile benchmark failed: " + e.Message);
+                return current;
+            }
+        }
+
         public static ModelProfile Benchmark(Config cfg, string assistantDir)
         {
             ModelProfileFile file = Load(assistantDir);
@@ -85,7 +122,7 @@ namespace CatCursor.Assistant
         {
             string hint = PromptBook.NormalizePack(cfg.profileHint);
             string pack = !string.IsNullOrWhiteSpace(cfg.profileHint) ? hint : (cfg.local ? "guided" : "standard");
-            var profile = new ModelProfile { modelKey = key, promptPack = pack, source = string.IsNullOrWhiteSpace(cfg.profileHint) ? "default" : "hint" };
+            var profile = new ModelProfile { modelKey = key, promptVersion = PromptBook.Version, promptPack = pack, source = string.IsNullOrWhiteSpace(cfg.profileHint) ? "default" : "hint" };
             ApplyPackDefaults(profile);
             return profile;
         }

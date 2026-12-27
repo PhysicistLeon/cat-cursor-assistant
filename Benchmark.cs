@@ -61,6 +61,7 @@ namespace CatCursor.Assistant
                 .ThenBy(p => p == tiePack ? 0 : (p == "standard" ? 1 : 2))
                 .First();
             ModelProfile result = Clone(seed, key);
+            result.promptVersion = PromptBook.Version;
             result.promptPack = chosen;
             result.source = "benchmark";
             result.migratedFrom = prior?.modelKey ?? "";
@@ -75,6 +76,7 @@ namespace CatCursor.Assistant
         {
             return new ModelProfile {
                 modelKey = modelKey,
+                promptVersion = source.promptVersion,
                 promptPack = source.promptPack,
                 source = source.source,
                 migratedFrom = source.migratedFrom,

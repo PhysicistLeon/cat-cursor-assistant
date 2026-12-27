@@ -126,6 +126,7 @@ namespace CatCursor.Assistant
             var current = new ActiveWindowInfo();
             DateTime currentStart = DateTime.MinValue, lastPoll = DateTime.MinValue, nextAnalyze = DateTime.Now.AddMinutes(Math.Max(0.02, cfg.everyMinutes));
             DateTime started = DateTime.Now, lastConfigCheck = DateTime.MinValue;
+            DateTime nextProfileBenchmark = DateTime.Now.AddSeconds(30);
             var loadGate = new LoadGate(); bool wasBlocked = false;
 
             while (true)
@@ -166,6 +167,13 @@ namespace CatCursor.Assistant
                     Log(assistantDir, wasBlocked
                         ? "LLM requests paused: CPU " + loadGate.LastCpu.GetValueOrDefault().ToString("0") + "%, GPU " + (loadGate.LastGpu.HasValue ? loadGate.LastGpu.Value.ToString("0") + "%" : "n/a")
                         : "LLM requests resumed after a quiet minute");
+                }
+                if (cfg.local && loadGate.AllowsRequest && now >= nextProfileBenchmark)
+                {
+                    nextProfileBenchmark = now.AddMinutes(1);
+                    ModelProfile currentProfile = ModelProfileStore.Resolve(cfg, assistantDir, false);
+                    if (ModelProfileStore.ShouldReBenchmark(currentProfile, loadGate.AllowsRequest))
+                        ModelProfileStore.TryBenchmarkLocal(cfg, assistantDir, loadGate);
                 }
                 var heldAsks = new List<Dictionary<string, object>>(); bool handledAsk = false;
                 Dictionary<string, object> command;

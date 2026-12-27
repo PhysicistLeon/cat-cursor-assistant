@@ -65,6 +65,15 @@ namespace CatCursor.Assistant
                 Check(saved.promptPack == "guided" && saved.source == "hint" && saved.modelKey == cfg.modelKey, "unknown local model receives per-model seed profile");
                 ModelProfile loadedAgain = ModelProfileStore.Resolve(cfg, assistantDir, true);
                 Check(loadedAgain.promptPack == "guided" && File.Exists(ModelProfileStore.FilePath(assistantDir)), "model profile persists separately");
+                Check(!string.IsNullOrEmpty(PromptBook.Version), "prompt book exposes non-empty version");
+                Check(saved.promptVersion == PromptBook.Version, "created profile records prompt version");
+                Check(!ModelProfileStore.ShouldReBenchmark(new ModelProfile { promptVersion = PromptBook.Version + "-old" }, false), "load gate blocks re-benchmark");
+                Check(ModelProfileStore.ShouldReBenchmark(new ModelProfile { promptVersion = PromptBook.Version + "-old", source = "benchmark", scores = new Dictionary<string, double> { { "standard", 1 } } }, true), "prompt version mismatch requires re-benchmark");
+                Check(ModelProfileStore.ShouldReBenchmark(new ModelProfile { promptVersion = PromptBook.Version, source = "hint" }, true), "hint profile without scores requires re-benchmark");
+                var storedBenchmark = new ModelProfile { modelKey = "benchmark-model@v1", promptVersion = PromptBook.Version, promptPack = "standard", source = "benchmark", scores = new Dictionary<string, double> { { "standard", 1 } } };
+                ModelProfileStore.SaveProfile(assistantDir, storedBenchmark);
+                ModelProfile loadedBenchmark = ModelProfileStore.Resolve(new Config { local = true, modelKey = storedBenchmark.modelKey }, assistantDir, false);
+                Check(!ModelProfileStore.ShouldReBenchmark(loadedBenchmark, true), "matching stored profile skips re-benchmark");
                 string scenarioJson = @"{
                   ""proposals"": [
                     {""id"":""theme.evening.dark"",""text"":""Evening light?"",""when"":{""timeWindow"":[""19:00"",""23:00""],""windowsTheme"":""light""},""action"":{""tool"":""windows.setTheme"",""args"":{""mode"":""dark""}},""cooldownMinutes"":1440},

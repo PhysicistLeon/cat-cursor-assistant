@@ -8,6 +8,7 @@ namespace CatCursor.Assistant
 {
     static class PromptBook
     {
+        public const string Version = "1";
         public static readonly string[] Packs = { "guided", "standard", "freeform" };
         static readonly Dictionary<string, string> cache = new Dictionary<string, string>();
 
