@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Web.Script.Serialization;
 
 namespace CatCursor.Assistant
 {
@@ -155,6 +156,30 @@ namespace CatCursor.Assistant
         {
             if (skills == null || skills.Count == 0) return "(none)";
             return string.Join("\n", skills.Select(s => "- " + s.Name + ": " + s.Description));
+        }
+
+        public static string SelectModelStep(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string text = raw.Trim();
+            int start = text.IndexOf('{'), end = text.LastIndexOf('}');
+            if (start < 0 || end <= start) return null;
+            try
+            {
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text.Substring(start, end - start + 1));
+                if (data == null) return null;
+                if (!data.TryGetValue("tool", out object tool) || !(tool is string toolName)
+                    || !string.Equals(toolName, "load_skill", StringComparison.OrdinalIgnoreCase)) return null;
+                if (!data.TryGetValue("name", out object name) || !(name is string skillName) || string.IsNullOrWhiteSpace(skillName)) return null;
+                return skillName.Trim();
+            }
+            catch (Exception) { return null; }
+        }
+
+        public static Skill Resolve(List<Skill> skills, string name)
+        {
+            if (skills == null || string.IsNullOrWhiteSpace(name)) return null;
+            return SkillRegistry.Find(skills, name.Trim());
         }
     }
 }

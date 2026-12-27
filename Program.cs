@@ -501,18 +501,53 @@ namespace CatCursor.Assistant
                 AppendChat(assistantDir, "Помощник", summaryAnswer);
                 return new AssistantReply { Text = summaryAnswer };
             }
-            string sys = PromptAssembler.BuildChat(profile.promptPack, skills, question, profile, out List<Skill> loaded);
-            if (loaded.Count > 0) Log(assistantDir, "skills loaded for chat: " + string.Join(",", loaded.Select(s => s.Name)));
             string user = context + "\n\nUser message:\n" + question;
+            List<Skill> loaded;
+            string sys;
             ParsedChatReply parsed = null; string raw = "", parseError = "";
-            for (int attempt = 0; attempt <= profile.repairRetries; attempt++)
+            if (profile.skillSelection == "model")
             {
-                string promptUser = attempt == 0 ? user : user + "\n\n" + PromptBook.Get(profile.promptPack, "repair");
-                raw = PostChat(cfg, sys, promptUser, profile.maxTokens, profile.temperature, assistantDir, attempt == 0 ? "ask" : "ask-repair");
-                if (string.IsNullOrEmpty(raw)) continue;
-                if (ReplyParser.TryParse(raw, profile.strictJson, out parsed, out parseError)) break;
-                parsed = null;
-                Log(assistantDir, "chat parse failed: " + parseError + ": " + Truncate(raw, 300));
+                sys = PromptAssembler.BuildChatWithTool(profile.promptPack, skills, profile);
+                int baseSysLength = sys.Length;
+                loaded = new List<Skill>();
+                for (int step = 0; step < 2; step++)
+                {
+                    raw = PostChat(cfg, sys, user, profile.maxTokens, profile.temperature, assistantDir, step == 0 ? "ask" : "ask-skill");
+                    if (string.IsNullOrEmpty(raw)) break;
+                    string requested = SkillRouter.SelectModelStep(raw);
+                    if (requested == null) break;
+                    Skill skill = SkillRouter.Resolve(skills, requested);
+                    bool alreadyLoaded = skill != null && loaded.Any(s => string.Equals(s.Name, skill.Name, StringComparison.OrdinalIgnoreCase));
+                    if (skill == null || alreadyLoaded || loaded.Count >= Math.Max(0, profile.maxSkillsPerTurn))
+                    {
+                        Log(assistantDir, "model skill request ignored: " + Truncate(requested, 80));
+                        break;
+                    }
+                    loaded.Add(skill);
+                    sys = PromptAssembler.AppendSkill(sys, skill, question, profile, baseSysLength);
+                    Log(assistantDir, "skill loaded by model: " + skill.Name);
+                }
+                if (loaded.Count > 0) Log(assistantDir, "skills loaded for chat: " + string.Join(",", loaded.Select(s => s.Name)));
+                if (!string.IsNullOrEmpty(raw) && ReplyParser.TryParse(raw, profile.strictJson, out parsed, out parseError)) { }
+                else if (!string.IsNullOrEmpty(raw) && SkillRouter.SelectModelStep(raw) == null)
+                    Log(assistantDir, "chat parse failed: " + parseError + ": " + Truncate(raw, 300));
+            }
+            else
+            {
+                sys = PromptAssembler.BuildChat(profile.promptPack, skills, question, profile, out loaded);
+                if (loaded.Count > 0) Log(assistantDir, "skills loaded for chat: " + string.Join(",", loaded.Select(s => s.Name)));
+            }
+            if (parsed == null)
+            {
+                for (int attempt = 0; attempt <= profile.repairRetries; attempt++)
+                {
+                    string promptUser = attempt == 0 ? user : user + "\n\n" + PromptBook.Get(profile.promptPack, "repair");
+                    raw = PostChat(cfg, sys, promptUser, profile.maxTokens, profile.temperature, assistantDir, attempt == 0 ? "ask" : "ask-repair");
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    if (ReplyParser.TryParse(raw, profile.strictJson, out parsed, out parseError)) break;
+                    parsed = null;
+                    Log(assistantDir, "chat parse failed: " + parseError + ": " + Truncate(raw, 300));
+                }
             }
             if (parsed == null)
             {

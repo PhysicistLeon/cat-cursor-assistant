@@ -53,6 +53,20 @@ namespace CatCursor.Assistant
                 string plain = PromptAssembler.BuildChat("standard", skills, "Как меня зовут?", profile, out List<Skill> none);
                 Check(none.Count == 0 && !plain.Contains("Loaded skill:"), "unrelated turn does not inject skill bodies");
 
+                var modelProfile = new ModelProfile { promptPack = "standard", maxSkillsPerTurn = 2, skillSelection = "model" };
+                Check(SkillRouter.SelectModelStep("{\"tool\":\"load_skill\",\"name\":\"pet-appearance\"}") == "pet-appearance", "model step parses load_skill request");
+                Check(SkillRouter.SelectModelStep("{\"answer\":\"ok\",\"rule\":null,\"settings\":null,\"style\":null}") == null, "model step ignores normal envelope");
+                Check(SkillRouter.SelectModelStep("not json") == null && SkillRouter.SelectModelStep("{\"tool\":\"load_skill\"}") == null, "model step ignores malformed input");
+                Check(SkillRouter.Resolve(skills, "pet-appearance") != null && SkillRouter.Resolve(skills, "unknown-skill") == null, "requested skill resolves by name and unknown names return null");
+                string withTool = PromptAssembler.BuildChatWithTool("standard", skills, modelProfile);
+                Check(withTool.Contains("load_skill") && withTool.Contains("Available skills") && !withTool.Contains("Loaded skill:"), "model mode adds load_skill instruction to catalog prompt");
+                string withoutTool = PromptAssembler.BuildChatWithTool("standard", skills, profile);
+                Check(!withoutTool.Contains("load_skill") && withoutTool.Contains("Available skills") && !withoutTool.Contains("Loaded skill:"), "router mode keeps catalog prompt without tool instruction");
+                string appended = PromptAssembler.AppendSkill("base", colors, "Сделай шапочку красной.", modelProfile, "base".Length);
+                Check(appended.Contains("Loaded skill: pet-appearance") && appended.Contains("D8392F"), "appended skill includes body and relevant reference");
+                string capped = PromptAssembler.AppendSkill("base", colors, "Сделай шапочку красной.", new ModelProfile { skillSelection = "model", maxSkillTokens = 200 }, "base".Length);
+                Check(capped.Length <= "base".Length + 200 * 4, "appended skill text respects maxSkillTokens");
+
                 Check(!ReplyParser.TryParse("{\"answer\":\"{\"settings\":null,\"style\":{\"accessory\":\"santa\",\"accessoryColor\":\"00A651\"},\"rule\":null,\"explanation\":\"x\"}", true, out _, out _), "malformed nested JSON from the incident is rejected");
                 Check(ReplyParser.TryParse("{\"answer\":\"Готово, шапочка снова красная.\",\"rule\":null,\"settings\":null,\"style\":{\"accessory\":\"santa\",\"accessoryColor\":\"D8392F\"}}", true, out ParsedChatReply reply, out _), "valid chat envelope parses");
                 Check(reply.Style != null && Convert.ToString(reply.Style["accessoryColor"]) == "D8392F", "style patch is preserved");
