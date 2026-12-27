@@ -147,8 +147,8 @@ namespace CatCursor.Assistant
                 var parts = new List<string>();
                 foreach (string file in Directory.GetFiles(wikiDir, "*.md").OrderByDescending(x => x).Take(4))
                 {
-                    string text = File.ReadAllText(file, Encoding.UTF8);
-                    if (text.Length > 2400) text = text.Substring(text.Length - 2400);
+                    string text = string.Join("\n", File.ReadAllLines(file, Encoding.UTF8).Where(l => !l.TrimStart().StartsWith("**Совет:**")));
+                    if (text.Length > 2000) text = text.Substring(text.Length - 2000);
                     parts.Add("## " + Path.GetFileName(file) + "\n" + text);
                 }
                 return string.Join("\n\n", parts);
@@ -202,6 +202,9 @@ namespace CatCursor.Assistant
         {
             string activityText = ReadActivities(activity);
             string memory = ReadMemory(cfg.wiki);
+            DateTime now = DateTime.Now;
+            DateTime first = activity.Count > 0 ? activity[0].start : now;
+            double observedMinutes = activity.Sum(iv => Math.Max(0.1, (iv.end - iv.start).TotalMinutes));
             string shot = cfg.screenshots ? CaptureScreen() : null;
             string url = (cfg.url ?? "").TrimEnd('/') + "/chat/completions";
             string lastError = "";
@@ -213,7 +216,7 @@ namespace CatCursor.Assistant
                     bool useImage = attempt == 0 && !string.IsNullOrEmpty(shot);
                     try
                     {
-                        string body = Json.Serialize(BuildPayload(cfg, activityText, memory, useImage ? shot : null));
+                        string body = Json.Serialize(BuildPayload(cfg, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
                         var response = http.PostAsync(url, new StringContent(body, Encoding.UTF8, "application/json")).Result;
                         string text = response.Content.ReadAsStringAsync().Result;
                         if (!response.IsSuccessStatusCode) { lastError = "HTTP " + (int)response.StatusCode + ": " + Truncate(text, 300); continue; }
@@ -224,7 +227,7 @@ namespace CatCursor.Assistant
                         var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
                         string content = dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
                         if (string.IsNullOrEmpty(content)) { lastError = "empty answer: " + Truncate(text, 240); continue; }
-                        ParseAndStore(cfg, content, assistantDir, verbose);
+                        if (!ParseAndStore(cfg, content, assistantDir, verbose)) { lastError = "rejected suspect answer"; continue; }
                         return true;
                     }
                     catch (Exception e) { lastError = e.GetType().Name + ": " + e.Message; }
@@ -234,10 +237,25 @@ namespace CatCursor.Assistant
             return false;
         }
 
-        static Dictionary<string, object> BuildPayload(Config cfg, string activity, string memory, string screenshotBase64)
+        static string Weekday(DateTime d)
         {
-            string system = "Ты — тихий локальный помощник, который живёт в курсоре-котике на компьютере пользователя. Ты ведёшь личную wiki о его работе: краткие записи о проектах, занятиях и полезных выводах. По журналу активности и последним записям wiki сделай короткую запись и, если уместно, один ненавязчивый совет по улучшению работы или отдыху. Не выдумывай того, чего нет в данных. Не повторяй недавние советы. Ответь ТОЛЬКО JSON без пояснений и без markdown: {\"wiki\":\"...\",\"advice\":\"...\"} Совет — одно короткое предложение на русском или пустая строка, если советовать нечего. Запись wiki — 1–3 предложения на русском.";
-            string userText = "Время: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "\n\nАктивность с прошлого анализа:\n" + activity + "\n\nПамять wiki (последние записи):\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory);
+            switch (d.DayOfWeek)
+            {
+                case DayOfWeek.Monday: return "понедельник";
+                case DayOfWeek.Tuesday: return "вторник";
+                case DayOfWeek.Wednesday: return "среда";
+                case DayOfWeek.Thursday: return "четверг";
+                case DayOfWeek.Friday: return "пятница";
+                case DayOfWeek.Saturday: return "суббота";
+                default: return "воскресенье";
+            }
+        }
+
+        static Dictionary<string, object> BuildPayload(Config cfg, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes)
+        {
+            string system = "Ты — тихий локальный помощник, который живёт в курсоре-котике на компьютере пользователя. Ты ведёшь фактическую wiki о его работе и изредка даёшь один короткий нейтральный совет.\nПравила:\n- Опирайся только на журнал активности, блок проверенных фактов и время с часов компьютера.\n- Не выдумывай события, праздники, время суток, длительность работы и причины. Если чего-то нет в данных — не упоминай это.\n- Не называй дату праздником или кануном Нового года, не пиши про полночь, куранты, шампанское, если этого прямо нет в данных.\n- Не оценивай продуктивность, настроение и самочувствие пользователя.\n- Не повторяй прошлые советы.\n- В wiki — только факты: какие приложения, окна и занятия были в журнале, 1–2 предложения на русском.\n- В advice — одно короткое предложение на русском (до 140 символов) или пустая строка, если полезного совета нет.\nОтветь ТОЛЬКО JSON без пояснений и markdown: {\"wiki\":\"...\",\"advice\":\"...\"}";
+            string facts = "Проверенные факты с часов компьютера:\nСейчас " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nНаблюдение за активностью идёт с " + first.ToString("HH:mm") + " до " + now.ToString("HH:mm") + "; в журнале суммарно " + observedMinutes.ToString("0.#") + " мин активности. Это НЕ длительность всего дня.\n";
+            string userText = facts + "\nАктивность с прошлого анализа:\n" + activity + "\n\nПроверенная wiki (только факты):\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory);
             object userContent;
             if (string.IsNullOrEmpty(screenshotBase64)) userContent = userText;
             else userContent = new object[] {
@@ -249,11 +267,18 @@ namespace CatCursor.Assistant
                 new Dictionary<string, object> { { "role", "user" }, { "content", userContent } }
             };
             return new Dictionary<string, object> {
-                { "model", cfg.model }, { "messages", messages }, { "max_tokens", 512 }, { "temperature", 0.3 }
+                { "model", cfg.model }, { "messages", messages }, { "max_tokens", 400 }, { "temperature", 0.1 }
             };
         }
 
-        static void ParseAndStore(Config cfg, string content, string assistantDir, bool verbose)
+        static bool Suspect(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            string l = s.ToLowerInvariant();
+            return new[] { "полноч", "курант", "шампан", "новогод", "новый год", "канун", "праздник", "часов подряд", "девять часов", "9 часов", "23:0", "00:0" }.Any(l.Contains);
+        }
+
+        static bool ParseAndStore(Config cfg, string content, string assistantDir, bool verbose)
         {
             string wiki = content.Trim(), advice = "";
             try
@@ -267,14 +292,21 @@ namespace CatCursor.Assistant
                 }
             }
             catch { }
-            if (wiki.Length > 1200) wiki = wiki.Substring(0, 1200);
-            if (advice.Length > 260) advice = advice.Substring(0, 260);
+            if (wiki.Length > 700) wiki = wiki.Substring(0, 700);
+            if (advice.Length > 140) advice = advice.Substring(0, 140);
+            if (Suspect(wiki) || Suspect(advice)) { Log(assistantDir, "rejected suspect answer: " + Truncate(wiki + " / " + advice, 300)); return false; }
+            if (wiki.Length == 0) return false;
             try
             {
                 Directory.CreateDirectory(cfg.wiki);
                 string file = Path.Combine(cfg.wiki, DateTime.Now.ToString("yyyy-MM-dd") + ".md");
                 if (!File.Exists(file)) File.WriteAllText(file, "# Дневник помощника — " + DateTime.Now.ToString("yyyy-MM-dd") + "\n\n", Encoding.UTF8);
-                File.AppendAllText(file, "## " + DateTime.Now.ToString("HH:mm") + "\n" + wiki + (string.IsNullOrEmpty(advice) ? "" : "\n\n**Совет:** " + advice) + "\n\n", Encoding.UTF8);
+                File.AppendAllText(file, "## " + DateTime.Now.ToString("HH:mm") + "\n" + wiki + "\n\n", Encoding.UTF8);
+                if (!string.IsNullOrEmpty(advice))
+                {
+                    string adir = Path.Combine(assistantDir, "advice"); Directory.CreateDirectory(adir);
+                    File.AppendAllText(Path.Combine(adir, DateTime.Now.ToString("yyyy-MM-dd") + ".log"), DateTime.Now.ToString("HH:mm") + " " + advice + "\n", Encoding.UTF8);
+                }
             }
             catch { }
             if (verbose) Console.Error.WriteLine("wiki: " + wiki + (string.IsNullOrEmpty(advice) ? "" : "\nadvice: " + advice));
@@ -283,6 +315,7 @@ namespace CatCursor.Assistant
                 Console.WriteLine(new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "type", "say" }, { "text", advice }, { "seconds", 10 } }));
                 Console.Out.Flush();
             }
+            return true;
         }
 
         static string Truncate(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n));
