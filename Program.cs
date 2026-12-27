@@ -317,13 +317,29 @@ namespace CatCursor.Assistant
         {
             try
             {
-                string file = Path.Combine(assistantDir, "advice", DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-                if (!File.Exists(file)) return "(советов сегодня не было)";
-                var lines = File.ReadAllLines(file, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).Reverse().Take(15).Reverse().ToArray();
-                if (lines.Length == 0) return "(советов сегодня не было)";
-                var sb = new StringBuilder();
-                foreach (string l in lines) sb.AppendLine("- " + l.Trim());
-                return sb.ToString();
+                string dir = Path.Combine(assistantDir, "advice"), date = DateTime.Now.ToString("yyyy-MM-dd");
+                if (!Directory.Exists(dir)) return "(советов сегодня не было)";
+                var entries = new List<string>();
+                string oldFile = Path.Combine(dir, date + ".log");
+                if (File.Exists(oldFile)) foreach (string l in File.ReadAllLines(oldFile, Encoding.UTF8)) if (!string.IsNullOrWhiteSpace(l)) entries.Add("- " + l.Trim() + " [контекст не сохранён]");
+                string file = Path.Combine(dir, date + ".jsonl");
+                if (File.Exists(file)) foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                {
+                    string l = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(l)) continue;
+                    try
+                    {
+                        var d = Json.Deserialize<Dictionary<string, object>>(l); if (d == null) continue;
+                        string t = Convert.ToString(d.ContainsKey("time") ? d["time"] : "");
+                        string a = Convert.ToString(d.ContainsKey("advice") ? d["advice"] : "");
+                        string app = Convert.ToString(d.ContainsKey("app") ? d["app"] : "");
+                        string title = Convert.ToString(d.ContainsKey("title") ? d["title"] : "");
+                        string evidence = Convert.ToString(d.ContainsKey("evidence") ? d["evidence"] : "");
+                        entries.Add("- " + t + " " + a + " (окно: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; основание: " + evidence) + ")");
+                    }
+                    catch { entries.Add("- " + l); }
+                }
+                if (entries.Count == 0) return "(советов сегодня не было)";
+                return string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15)));
             }
             catch { return "(история советов недоступна)"; }
         }
@@ -399,12 +415,12 @@ namespace CatCursor.Assistant
             string sys, user;
             if (summary)
             {
-                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из wiki, журнала активности и контекста. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь просит объяснить предыдущий совет — опирайся на блок «Недавние советы питомца» и историю диалога; не говори, что истории нет, если она есть в контексте.";
+                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из wiki, журнала активности и контекста. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь просит объяснить предыдущий совет — опирайся на блок «Недавние советы питомца» и историю диалога; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай.";
                 user = context + "\n\nЗапрос: подведи краткий итог сегодняшней работы (3–5 коротких пунктов) только по данным выше.";
             }
             else
             {
-                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из контекста и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь спрашивает о предыдущем совете или сообщении питомца — используй «Недавние советы питомца» и «Историю диалога»; не говори, что истории нет, если она есть в контексте.\nЕсли пользователь выражает пожелание к поведению питомца (например, «не мяукай, когда играет YouTube», «не показывай советы, когда я в игре»), автоматически создай одно правило-хук в поле rule. Не пиши код.\nОтветь ТОЛЬКО JSON без markdown: {\"answer\":\"...\",\"rule\":null | {\"when\":{\"appAny\":[\"...\"],\"titleAny\":[\"...\"],\"audioPlaying\":true},\"then\":{\"muteSounds\":[\"voice-cat\"],\"muteAdvice\":false,\"hideEffects\":false},\"explanation\":\"...\"}}\nВ when все указанные условия должны совпадать; appAny — подстроки имени процесса, titleAny — подстроки заголовка без учёта регистра, audioPlaying — true только если звук приложения реально играет; нужно хотя бы одно условие. В then разрешены только muteSounds (all, tap, tap2, roll, purr, fall, voice-cat, voice-fox, voice-bunny, voice-bear, voice-dog, voice-picture), muteAdvice (boolean), hideEffects (boolean); нужно хотя бы одно действие. Если пользователь просто задаёт вопрос или просит объяснить — rule должен быть null. Фраза «не мяукай, когда играет YouTube» означает titleAny:[\"YouTube\"], audioPlaying:true, muteSounds:[\"voice-cat\"]; без слова «играет» audioPlaying не указывай.";
+                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из контекста и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь спрашивает о предыдущем совете или сообщении питомца — используй «Недавние советы питомца» (там сохранены окно и основание) и «Историю диалога»; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай путь.\nЕсли пользователь выражает пожелание к поведению питомца (например, «не мяукай, когда играет YouTube», «не показывай советы, когда я в игре»), автоматически создай одно правило-хук в поле rule. Не пиши код.\nОтветь ТОЛЬКО JSON без markdown: {\"answer\":\"...\",\"rule\":null | {\"when\":{\"appAny\":[\"...\"],\"titleAny\":[\"...\"],\"audioPlaying\":true},\"then\":{\"muteSounds\":[\"voice-cat\"],\"muteAdvice\":false,\"hideEffects\":false},\"explanation\":\"...\"}}\nВ when все указанные условия должны совпадать; appAny — подстроки имени процесса, titleAny — подстроки заголовка без учёта регистра, audioPlaying — true только если звук приложения реально играет; нужно хотя бы одно условие. В then разрешены только muteSounds (all, tap, tap2, roll, purr, fall, voice-cat, voice-fox, voice-bunny, voice-bear, voice-dog, voice-picture), muteAdvice (boolean), hideEffects (boolean); нужно хотя бы одно действие. Если пользователь просто задаёт вопрос или просит объяснить — rule должен быть null. Фраза «не мяукай, когда играет YouTube» означает titleAny:[\"YouTube\"], audioPlaying:true, muteSounds:[\"voice-cat\"]; без слова «играет» audioPlaying не указывай.";
                 user = context + "\n\nСообщение пользователя:\n" + question;
             }
             string raw = PostChat(cfg, sys, user, 700, 0.1, assistantDir, summary ? "summary" : "ask");
@@ -489,6 +505,7 @@ namespace CatCursor.Assistant
             DateTime first = activity.Count > 0 ? activity[0].start : now;
             double observedMinutes = activity.Sum(iv => Math.Max(0.1, (iv.end - iv.start).TotalMinutes));
             string shot = cfg.screenshots ? CaptureScreen() : null;
+            var currentWindow = ActiveWindow.Read();
             string url = (cfg.url ?? "").TrimEnd('/') + "/chat/completions";
             string lastError = "";
             using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(180) })
@@ -510,7 +527,7 @@ namespace CatCursor.Assistant
                         var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
                         string content = dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
                         if (string.IsNullOrEmpty(content)) { lastError = "empty answer: " + Truncate(text, 240); continue; }
-                        if (!ParseAndStore(cfg, content, assistantDir, verbose)) { lastError = "rejected suspect answer"; continue; }
+                        if (!ParseAndStore(cfg, content, assistantDir, verbose, currentWindow)) { lastError = "rejected suspect answer"; continue; }
                         return true;
                     }
                     catch (Exception e) { lastError = e.GetType().Name + ": " + e.Message; }
@@ -536,7 +553,7 @@ namespace CatCursor.Assistant
 
         static Dictionary<string, object> BuildPayload(Config cfg, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes)
         {
-            string system = "Ты — тихий локальный помощник, который живёт в курсоре-котике на компьютере пользователя. Ты ведёшь фактическую wiki о его работе и изредка даёшь один короткий нейтральный совет.\nПравила:\n- Опирайся только на журнал активности, блок проверенных фактов и время с часов компьютера.\n- Не выдумывай события, праздники, время суток, длительность работы и причины. Если чего-то нет в данных — не упоминай это.\n- Не называй дату праздником или кануном Нового года, не пиши про полночь, куранты, шампанское, если этого прямо нет в данных.\n- Не оценивай продуктивность, настроение и самочувствие пользователя.\n- Не повторяй прошлые советы.\n- В wiki — только факты: какие приложения, окна и занятия были в журнале, 1–2 предложения на русском.\n- В advice — одно короткое предложение на русском (до 140 символов) или пустая строка, если полезного совета нет.\nОтветь ТОЛЬКО JSON без пояснений и markdown: {\"wiki\":\"...\",\"advice\":\"...\"}";
+            string system = "Ты — тихий локальный помощник, который живёт в курсоре-котике на компьютере пользователя. Ты ведёшь фактическую wiki о его работе и изредка даёшь один короткий нейтральный совет.\nПравила:\n- Опирайся только на журнал активности, блок проверенных фактов и время с часов компьютера.\n- Не выдумывай события, праздники, время суток, длительность работы и причины. Если чего-то нет в данных — не упоминай это.\n- Не называй дату праздником или кануном Нового года, не пиши про полночь, куранты, шампанское, если этого прямо нет в данных.\n- Не оценивай продуктивность, настроение и самочувствие пользователя.\n- Не повторяй прошлые советы.\n- Не советуй коммитить, править или открывать конкретный файл, если в данных нет его полного пути: если видно только имя файла, не давай такой совет.\n- Лучше пустой advice, чем догадка или общий совет.\n- В wiki — только факты: какие приложения, окна и занятия были в журнале, 1–2 предложения на русском.\n- В advice — одно короткое предложение на русском (до 140 символов) или пустая строка.\n- В evidence — какие именно факты из журнала, окна или wiki подтверждают совет; пустая строка, если advice пуст.\nОтветь ТОЛЬКО JSON без пояснений и markdown: {\"wiki\":\"...\",\"advice\":\"...\",\"evidence\":\"...\"}";
             string facts = "Проверенные факты с часов компьютера:\nСейчас " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nНаблюдение за активностью идёт с " + first.ToString("HH:mm") + " до " + now.ToString("HH:mm") + "; в журнале суммарно " + observedMinutes.ToString("0.#") + " мин активности. Это НЕ длительность всего дня.\n";
             string userText = facts + "\nАктивность с прошлого анализа:\n" + activity + "\n\nПроверенная wiki (только факты):\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory);
             object userContent;
@@ -561,9 +578,9 @@ namespace CatCursor.Assistant
             return new[] { "полноч", "курант", "шампан", "новогод", "новый год", "канун", "праздник", "часов подряд", "девять часов", "9 часов", "23:0", "00:0" }.Any(l.Contains);
         }
 
-        static bool ParseAndStore(Config cfg, string content, string assistantDir, bool verbose)
+        static bool ParseAndStore(Config cfg, string content, string assistantDir, bool verbose, ActiveWindowInfo window)
         {
-            string wiki = content.Trim(), advice = "";
+            string wiki = content.Trim(), advice = "", evidence = "";
             try
             {
                 int a = content.IndexOf('{'), b = content.LastIndexOf('}');
@@ -572,11 +589,13 @@ namespace CatCursor.Assistant
                     var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(content.Substring(a, b - a + 1));
                     if (d.TryGetValue("wiki", out var w) && w is string) wiki = ((string)w).Trim();
                     if (d.TryGetValue("advice", out var ad) && ad is string) advice = ((string)ad).Trim();
+                    if (d.TryGetValue("evidence", out var ev) && ev is string) evidence = ((string)ev).Trim();
                 }
             }
             catch { }
             if (wiki.Length > 700) wiki = wiki.Substring(0, 700);
             if (advice.Length > 140) advice = advice.Substring(0, 140);
+            if (evidence.Length > 400) evidence = evidence.Substring(0, 400);
             if (Suspect(wiki) || Suspect(advice)) { Log(assistantDir, "rejected suspect answer: " + Truncate(wiki + " / " + advice, 300)); return false; }
             if (wiki.Length == 0) return false;
             try
@@ -588,11 +607,12 @@ namespace CatCursor.Assistant
                 if (!string.IsNullOrEmpty(advice))
                 {
                     string adir = Path.Combine(assistantDir, "advice"); Directory.CreateDirectory(adir);
-                    File.AppendAllText(Path.Combine(adir, DateTime.Now.ToString("yyyy-MM-dd") + ".log"), DateTime.Now.ToString("HH:mm") + " " + advice + "\n", Encoding.UTF8);
+                    var rec = new Dictionary<string, object> { { "time", DateTime.Now.ToString("HH:mm") }, { "advice", advice }, { "evidence", evidence }, { "app", window.app }, { "title", window.title }, { "wiki", wiki } };
+                    File.AppendAllText(Path.Combine(adir, DateTime.Now.ToString("yyyy-MM-dd") + ".jsonl"), Json.Serialize(rec) + "\n", new UTF8Encoding(false));
                 }
             }
             catch { }
-            if (verbose) Console.Error.WriteLine("wiki: " + wiki + (string.IsNullOrEmpty(advice) ? "" : "\nadvice: " + advice));
+            if (verbose) Console.Error.WriteLine("wiki: " + wiki + (string.IsNullOrEmpty(advice) ? "" : "\nadvice: " + advice + (string.IsNullOrEmpty(evidence) ? "" : "\nevidence: " + evidence)));
             if (!string.IsNullOrEmpty(advice))
             {
                 Console.WriteLine(new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "type", "say" }, { "text", advice }, { "seconds", 10 } }));
