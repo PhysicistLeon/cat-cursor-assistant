@@ -24,6 +24,7 @@ namespace CatCursor.Assistant
         public string wiki { get; set; } = "";
         public double everyMinutes { get; set; } = 5;
         public bool screenshots { get; set; } = true;
+        public bool local { get; set; }
         public int parent { get; set; }
     }
 
@@ -114,6 +115,7 @@ namespace CatCursor.Assistant
             var current = new ActiveWindowInfo();
             DateTime currentStart = DateTime.MinValue, lastPoll = DateTime.MinValue, nextAnalyze = DateTime.Now.AddMinutes(Math.Max(0.02, cfg.everyMinutes));
             DateTime started = DateTime.Now, lastConfigCheck = DateTime.MinValue;
+            var loadGate = new LoadGate(); bool wasBlocked = false;
 
             while (true)
             {
@@ -146,8 +148,23 @@ namespace CatCursor.Assistant
                         current = seen; currentStart = now;
                     }
                 }
+                loadGate.Update(cfg.local, now);
+                if (loadGate.IsBlocked != wasBlocked)
+                {
+                    wasBlocked = loadGate.IsBlocked;
+                    Log(assistantDir, wasBlocked
+                        ? "LLM requests paused: CPU " + loadGate.LastCpu.GetValueOrDefault().ToString("0") + "%, GPU " + (loadGate.LastGpu.HasValue ? loadGate.LastGpu.Value.ToString("0") + "%" : "n/a")
+                        : "LLM requests resumed after a quiet minute");
+                }
+                var heldAsks = new List<Dictionary<string, object>>(); bool handledAsk = false;
                 Dictionary<string, object> command;
-                while (commands.TryDequeue(out command)) HandleCommand(cfg, command, activityDir, assistantDir);
+                while (commands.TryDequeue(out command))
+                {
+                    bool needsLlm = command.ContainsKey("type") && (command["type"] as string) == "ask";
+                    if (needsLlm && (!loadGate.AllowsRequest || handledAsk)) heldAsks.Add(command);
+                    else { HandleCommand(cfg, command, activityDir, assistantDir); if (needsLlm) handledAsk = true; }
+                }
+                foreach (var ask in heldAsks) commands.Enqueue(ask);
                 DateTime stamp = File.Exists(rulesPath) ? File.GetLastWriteTimeUtc(rulesPath) : DateTime.MinValue;
                 if (stamp != rulesStamp) { rulesStamp = stamp; rules = LoadRules(rulesPath); }
                 if (!once)
@@ -158,6 +175,7 @@ namespace CatCursor.Assistant
                     if (sig != lastHookSig) { lastHookSig = sig; Console.WriteLine(Json.Serialize(hook.Message())); Console.Out.Flush(); }
                 }
                 bool ready = once ? (now - started > TimeSpan.FromSeconds(2)) : (now >= nextAnalyze);
+                if (ready && !loadGate.AllowsRequest) { nextAnalyze = now.AddSeconds(5); ready = false; }
                 if (ready)
                 {
                     if (currentStart != DateTime.MinValue && (!string.IsNullOrEmpty(current.app) || !string.IsNullOrEmpty(current.title)))
