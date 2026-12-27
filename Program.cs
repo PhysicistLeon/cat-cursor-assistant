@@ -258,7 +258,7 @@ namespace CatCursor.Assistant
             bool summary = mode == "summary";
             if (!summary && string.IsNullOrWhiteSpace(text)) return;
             string answer = AskLlm(cfg, text.Trim(), summary, activityDir, assistantDir);
-            if (string.IsNullOrEmpty(answer)) return;
+            if (string.IsNullOrEmpty(answer)) answer = "Не удалось получить ответ от локальной LLM.";
             Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "type", "answer" }, { "text", answer } }));
             Console.Out.Flush();
         }
