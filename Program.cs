@@ -252,6 +252,7 @@ namespace CatCursor.Assistant
                 Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "type", "answer" }, { "text", "Советы питомца за сегодня:\n\n" + hist } }));
                 Console.Out.Flush(); return;
             }
+            if (type == "chatReset") { ResetChat(assistantDir); return; }
             if (type != "ask") return;
             string mode = cmd.ContainsKey("mode") ? cmd["mode"] as string : null;
             string text = "";
@@ -343,6 +344,20 @@ namespace CatCursor.Assistant
                 return string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15)));
             }
             catch { return "(история советов недоступна)"; }
+        }
+
+        static void ResetChat(string assistantDir)
+        {
+            try
+            {
+                string dir = Path.Combine(assistantDir, "chat"), file = Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd") + ".log");
+                if (!File.Exists(file)) return;
+                string archive = Path.Combine(dir, "archive"); Directory.CreateDirectory(archive);
+                string dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + ".log");
+                if (File.Exists(dest)) dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + "-" + Environment.TickCount + ".log");
+                File.Move(file, dest);
+            }
+            catch { }
         }
 
         static string ReadChatHistory(string assistantDir)
