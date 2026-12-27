@@ -53,3 +53,18 @@ CatCursor.Assistant.exe --config C:/path/config.json --once
 ```
 
 Cat Cursor читает `stdout` и показывает текст в облачке, когда питомец не скрыт и не действует тихий режим. Ответы и ошибки LLM пишутся в `assistant/assistant.log`.
+
+### Команды из меню клубка
+
+Cat Cursor может прислать в `stdin` строку JSON:
+
+```json
+{"type":"ask","textB64":"base64 от UTF-8 текста вопроса"}
+{"type":"ask","mode":"summary"}
+```
+
+Плагин отвечает строкой в `stdout`:
+
+```json
+{"type":"answer","text":"Ответ модели"}
+```

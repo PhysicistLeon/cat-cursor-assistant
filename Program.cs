@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -60,6 +61,9 @@ namespace CatCursor.Assistant
             string activityDir = Path.Combine(assistantDir, "activity");
             try { Directory.CreateDirectory(cfg.wiki); Directory.CreateDirectory(activityDir); } catch { }
 
+            var commands = new ConcurrentQueue<Dictionary<string, object>>();
+            var inputThread = new Thread(() => { try { string line; while ((line = Console.ReadLine()) != null) { try { var cmd = Json.Deserialize<Dictionary<string, object>>(line); if (cmd != null) commands.Enqueue(cmd); } catch { } } } catch { } }) { IsBackground = true };
+            inputThread.Start();
             var pending = new List<Interval>();
             var current = new ActiveWindowInfo();
             DateTime currentStart = DateTime.MinValue, lastPoll = DateTime.MinValue, nextAnalyze = DateTime.Now.AddMinutes(Math.Max(0.02, cfg.everyMinutes));
@@ -96,6 +100,8 @@ namespace CatCursor.Assistant
                         current = seen; currentStart = now;
                     }
                 }
+                Dictionary<string, object> command;
+                while (commands.TryDequeue(out command)) HandleCommand(cfg, command, activityDir, assistantDir);
                 bool ready = once ? (now - started > TimeSpan.FromSeconds(2)) : (now >= nextAnalyze);
                 if (ready)
                 {
@@ -154,6 +160,80 @@ namespace CatCursor.Assistant
                 return string.Join("\n\n", parts);
             }
             catch { return ""; }
+        }
+
+        static void HandleCommand(Config cfg, Dictionary<string, object> cmd, string activityDir, string assistantDir)
+        {
+            if (!(cmd.ContainsKey("type") && (cmd["type"] as string) == "ask")) return;
+            string mode = cmd.ContainsKey("mode") ? cmd["mode"] as string : null;
+            string text = "";
+            if (cmd.ContainsKey("textB64") && cmd["textB64"] is string b64) { try { text = Encoding.UTF8.GetString(Convert.FromBase64String(b64)); } catch { } }
+            bool summary = mode == "summary";
+            if (!summary && string.IsNullOrWhiteSpace(text)) return;
+            string answer = AskLlm(cfg, text.Trim(), summary, activityDir, assistantDir);
+            if (string.IsNullOrEmpty(answer)) return;
+            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "type", "answer" }, { "text", answer } }));
+            Console.Out.Flush();
+        }
+
+        static string ReadTodayActivity(string dir, DateTime now)
+        {
+            string file = Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".jsonl");
+            if (!File.Exists(file)) return "(журнал пуст)";
+            var totals = new Dictionary<string, double>(); DateTime first = DateTime.MaxValue, last = DateTime.MinValue;
+            try
+            {
+                foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                {
+                    string line = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(line)) continue;
+                    var r = Json.Deserialize<Dictionary<string, object>>(line); if (r == null) continue;
+                    DateTime a = DateTime.Parse(Convert.ToString(r["start"])); DateTime b = DateTime.Parse(Convert.ToString(r["end"]));
+                    string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "неизвестно");
+                    if (b <= a) continue; double mins = (b - a).TotalMinutes;
+                    if (!totals.ContainsKey(app)) totals[app] = 0; totals[app] += mins;
+                    if (a < first) first = a; if (b > last) last = b;
+                }
+            }
+            catch { }
+            if (totals.Count == 0) return "(журнал пуст)";
+            string apps = string.Join(", ", totals.OrderByDescending(x => x.Value).Select(x => x.Key + " — " + x.Value.ToString("0.#") + " мин"));
+            double total = totals.Values.Sum();
+            return "Наблюдение " + first.ToString("HH:mm") + "–" + last.ToString("HH:mm") + ", суммарно " + total.ToString("0.#") + " мин. " + apps + ".";
+        }
+
+        static string AskLlm(Config cfg, string question, bool summary, string activityDir, string assistantDir)
+        {
+            DateTime now = DateTime.Now;
+            string facts = "Время компьютера: " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n";
+            string sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из wiki, журнала активности и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки; если данных нет — прямо скажи об этом.";
+            string body = facts + (summary ? "Составь краткий итог сегодняшней работы: 3–5 коротких пунктов, только по данным ниже." : "Сообщение пользователя:\n" + question)
+                + "\n\nПроверенная wiki:\n" + (string.IsNullOrEmpty(ReadMemory(cfg.wiki)) ? "(пусто)" : ReadMemory(cfg.wiki))
+                + "\n\nЖурнал активности за сегодня:\n" + ReadTodayActivity(activityDir, now);
+            var messages = new List<object> {
+                new Dictionary<string, object> { { "role", "system" }, { "content", sys } },
+                new Dictionary<string, object> { { "role", "user" }, { "content", body } }
+            };
+            var payload = new Dictionary<string, object> { { "model", cfg.model }, { "messages", messages }, { "max_tokens", 700 }, { "temperature", 0.2 } };
+            try
+            {
+                using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(180) })
+                {
+                    if (!string.IsNullOrEmpty(cfg.apiKey)) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", cfg.apiKey);
+                    var response = http.PostAsync((cfg.url ?? "").TrimEnd('/') + "/chat/completions", new StringContent(Json.Serialize(payload), Encoding.UTF8, "application/json")).Result;
+                    string text = response.Content.ReadAsStringAsync().Result;
+                    if (!response.IsSuccessStatusCode) { Log(assistantDir, "ask failed HTTP " + (int)response.StatusCode + ": " + Truncate(text, 200)); return ""; }
+                    var message = Json.Deserialize<Dictionary<string, object>>(text);
+                    var choices = message.ContainsKey("choices") ? message["choices"] as System.Collections.IList : null;
+                    var choice = choices != null && choices.Count > 0 ? choices[0] as Dictionary<string, object> : null;
+                    var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
+                    string answer = dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
+                    if (string.IsNullOrEmpty(answer)) return "";
+                    answer = answer.Trim();
+                    if (summary && Suspect(answer)) { Log(assistantDir, "rejected suspect summary: " + Truncate(answer, 200)); return ""; }
+                    return answer.Length > 2400 ? answer.Substring(0, 2400) : answer;
+                }
+            }
+            catch (Exception e) { Log(assistantDir, "ask failed: " + e.GetType().Name + ": " + e.Message); return ""; }
         }
 
         static string ReadActivities(List<Interval> list)
