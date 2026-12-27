@@ -60,6 +60,12 @@ namespace CatCursor.Assistant
         public HookThen then { get; set; } = new HookThen();
     }
     sealed class HookFile { public List<HookRule> rules { get; set; } = new List<HookRule>(); }
+    sealed class AssistantReply
+    {
+        public string Text = "";
+        public Dictionary<string, object> Settings, Style;
+    }
+
     sealed class HookState
     {
         public readonly SortedSet<string> Sounds = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -259,9 +265,13 @@ namespace CatCursor.Assistant
             if (cmd.ContainsKey("textB64") && cmd["textB64"] is string b64) { try { text = Encoding.UTF8.GetString(Convert.FromBase64String(b64)); } catch { } }
             bool summary = mode == "summary";
             if (!summary && string.IsNullOrWhiteSpace(text)) return;
-            string answer = AskLlm(cfg, text.Trim(), summary, activityDir, assistantDir);
-            if (string.IsNullOrEmpty(answer)) answer = "Не удалось получить ответ от локальной LLM.";
-            Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "type", "answer" }, { "text", answer } }));
+            object state = cmd.ContainsKey("state") ? cmd["state"] : null;
+            var reply = AskLlm(cfg, text.Trim(), summary, activityDir, assistantDir, state);
+            if (reply == null || string.IsNullOrEmpty(reply.Text)) reply = new AssistantReply { Text = "Не удалось получить ответ от локальной LLM." };
+            var outMsg = new Dictionary<string, object> { { "type", "answer" }, { "text", reply.Text } };
+            if (reply.Settings != null && reply.Settings.Count > 0) outMsg["settings"] = reply.Settings;
+            if (reply.Style != null && reply.Style.Count > 0) outMsg["style"] = reply.Style;
+            Console.WriteLine(Json.Serialize(outMsg));
             Console.Out.Flush();
         }
 
@@ -415,7 +425,7 @@ namespace CatCursor.Assistant
             catch { return false; }
         }
 
-        static string AskLlm(Config cfg, string question, bool summary, string activityDir, string assistantDir)
+        static AssistantReply AskLlm(Config cfg, string question, bool summary, string activityDir, string assistantDir, object state)
         {
             DateTime now = DateTime.Now;
             var aw = ActiveWindow.Read(); bool audio = AudioActivity.IsProcessPlaying(aw.app);
@@ -424,7 +434,9 @@ namespace CatCursor.Assistant
             string recentAdvice = ReadRecentAdvice(assistantDir);
             string chat = ReadChatHistory(assistantDir);
             string activity = ReadTodayActivity(activityDir, now);
-            string context = facts + "\nНедавние советы питомца (то, что он показывал в облачке):\n" + recentAdvice
+            string stateText = state == null ? "(нет данных)" : Json.Serialize(state);
+            string context = facts + "\nТекущее состояние приложения (JSON):\n" + stateText
+                + "\n\nНедавние советы питомца (то, что он показывал в облачке):\n" + recentAdvice
                 + "\n\nИстория диалога с помощником:\n" + chat
                 + "\n\nПроверенная wiki:\n" + (string.IsNullOrEmpty(memory) ? "(пусто)" : memory)
                 + "\n\nЖурнал активности за сегодня:\n" + activity;
@@ -436,12 +448,13 @@ namespace CatCursor.Assistant
             }
             else
             {
-                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из контекста и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь спрашивает о предыдущем совете или сообщении питомца — используй «Недавние советы питомца» (там сохранены окно и основание) и «Историю диалога»; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай путь.\nЕсли пользователь выражает пожелание к поведению питомца (например, «не мяукай, когда играет YouTube», «не показывай советы, когда я в игре»), автоматически создай одно правило-хук в поле rule. Не пиши код.\nОтветь ТОЛЬКО JSON без markdown: {\"answer\":\"...\",\"rule\":null | {\"when\":{\"appAny\":[\"...\"],\"titleAny\":[\"...\"],\"audioPlaying\":true},\"then\":{\"muteSounds\":[\"voice-cat\"],\"muteAdvice\":false,\"hideEffects\":false},\"explanation\":\"...\"}}\nВ when все указанные условия должны совпадать; appAny — подстроки имени процесса, titleAny — подстроки заголовка без учёта регистра, audioPlaying — true только если звук приложения реально играет; нужно хотя бы одно условие. В then разрешены только muteSounds (all, tap, tap2, roll, purr, fall, voice-cat, voice-fox, voice-bunny, voice-bear, voice-dog, voice-picture), muteAdvice (boolean), hideEffects (boolean); нужно хотя бы одно действие. Если пользователь просто задаёт вопрос или просит объяснить — rule должен быть null. Фраза «не мяукай, когда играет YouTube» означает titleAny:[\"YouTube\"], audioPlaying:true, muteSounds:[\"voice-cat\"]; без слова «играет» audioPlaying не указывай.";
+                sys = "Ты — локальный помощник в курсоре-котике. Отвечай кратко по-русски, только по фактам из контекста и сообщения пользователя. Не выдумывай праздники, время суток, длительность работы, события и оценки. Если пользователь спрашивает о предыдущем совете или сообщении питомца — используй «Недавние советы питомца» и «Историю диалога»; не говори, что истории нет, если она есть в контексте. Если в сохранённом основании нет полного пути или детали — прямо скажи, что в контексте этого нет, и не угадывай.\nЕсли пользователь выражает пожелание к поведению питомца (например, «не мяукай, когда играет YouTube», «не показывай советы, когда я в игре»), автоматически создай одно правило-хук в поле rule. Не пиши код.\nТы также можешь менять настройки Cat Cursor и внешность питомца через поля settings и style; возвращай только изменяемые поля, не трогай остальные.\nsettings: size (36..150), opacity (0.3..1), messageSize (0.75..2.5), soundVolume (0.05..1), sounds (bool), toy (none/yarn/mouse/feather/fish/any), quietFullscreen/quietSystem/pauseBattery/pauseIdle/breakReminder/naps/hideTyping (bool), pauseAfter (1..60), breakAfter (5..180), breakReset (1..10).\nstyle: accessory (none/collar/bow/santa), accessoryColor/fur/fur2/eye/pupil/outline/inner/accent (hex RRGGBB), word (до 10 символов), pattern (solid/tabby/tuxedo/patches/points/spots), pupilSize (0.3..0.95), eyeSize (0.6..1.4), outlineWidth (0..2), chub (0.8..1.35), head (0.8..1.25), ears (0.5..1.5), tail (0.4..1.3), fluff (0.8..3).\nЕсли просят поменять шапку с красной на зелёную — верни style: {\"accessory\":\"santa\",\"accessoryColor\":\"00A651\"}.\nОтветь ТОЛЬКО JSON без markdown: {\"answer\":\"...\",\"rule\":null | {\"when\":{\"appAny\":[\"...\"],\"titleAny\":[\"...\"],\"audioPlaying\":true},\"then\":{\"muteSounds\":[\"voice-cat\"],\"muteAdvice\":false,\"hideEffects\":false},\"explanation\":\"...\"},\"settings\":null | {...},\"style\":null | {...}}\nВ when все указанные условия должны совпадать; appAny — подстроки имени процесса, titleAny — подстроки заголовка без учёта регистра, audioPlaying — true только если звук приложения реально играет; нужно хотя бы одно условие. В then разрешены только muteSounds (all, tap, tap2, roll, purr, fall, voice-cat, voice-fox, voice-bunny, voice-bear, voice-dog, voice-picture), muteAdvice (boolean), hideEffects (boolean); нужно хотя бы одно действие. Если пользователь просто задаёт вопрос, просит объяснить или изменить настройки/внешность — rule должен быть null. Если вопрос не про настройки и не про внешность — settings и style должны быть null.";
                 user = context + "\n\nСообщение пользователя:\n" + question;
             }
             string raw = PostChat(cfg, sys, user, 700, 0.1, assistantDir, summary ? "summary" : "ask");
-            if (string.IsNullOrEmpty(raw)) return "";
+            if (string.IsNullOrEmpty(raw)) return null;
             string answer = raw.Trim(), ruleNote = "";
+            Dictionary<string, object> settingsPatch = null, stylePatch = null;
             if (!summary)
             {
                 try
@@ -458,17 +471,19 @@ namespace CatCursor.Assistant
                                 if (TrySaveRule(d["rule"], question, assistantDir, out string explanation)) ruleNote = "\n\nПравило сохранено" + (string.IsNullOrWhiteSpace(explanation) ? "." : ": " + explanation);
                                 else Log(assistantDir, "rule rejected: " + Truncate(Json.Serialize(d["rule"]), 200));
                             }
+                            if (d.ContainsKey("settings") && d["settings"] is Dictionary<string, object> sp && sp.Count > 0) settingsPatch = sp;
+                            if (d.ContainsKey("style") && d["style"] is Dictionary<string, object> st && st.Count > 0) stylePatch = st;
                         }
                     }
                 }
                 catch { }
             }
-            if (string.IsNullOrWhiteSpace(answer)) return "";
-            if (summary && Suspect(answer)) { Log(assistantDir, "rejected suspect summary: " + Truncate(answer, 200)); return ""; }
+            if (string.IsNullOrWhiteSpace(answer)) return null;
+            if (summary && Suspect(answer)) { Log(assistantDir, "rejected suspect summary: " + Truncate(answer, 200)); return null; }
             if (answer.Length > 2400) answer = answer.Substring(0, 2400);
             AppendChat(assistantDir, "Пользователь", summary ? "Подведи итог дня" : question);
             AppendChat(assistantDir, "Помощник", answer);
-            return summary ? answer : answer + ruleNote;
+            return new AssistantReply { Text = summary ? answer : answer + ruleNote, Settings = settingsPatch, Style = stylePatch };
         }
 
         static string ReadActivities(List<Interval> list)

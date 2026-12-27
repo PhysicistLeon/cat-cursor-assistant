@@ -50,6 +50,8 @@ CatCursor.Assistant.exe --config C:/path/config.json --once
 
 Условия: `appAny`, `titleAny`, `audioPlaying`. Действия: `muteSounds` (голоса и звуки или `all`), `muteAdvice`, `hideEffects`. Произвольный код не создаётся и не исполняется.
 
+В обычном сообщении модель также может вернуть поля `settings` и `style` с изменяемыми настройками приложения или внешности питомца (цвета `RRGGBB`, одежда `none/collar/bow/santa`, размеры и звук). Хост проверяет белый список полей и диапазоны перед применением.
+
 ## Протокол с Cat Cursor
 
 Плагин пишет в `stdout` строки JSON:
