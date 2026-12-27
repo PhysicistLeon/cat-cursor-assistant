@@ -30,6 +30,7 @@ namespace CatCursor.Assistant
     sealed class ActiveWindowInfo
     {
         public string app = "", title = "";
+        public int left, top, right, bottom;
         public bool Same(ActiveWindowInfo other) => app == other.app && title == other.title;
     }
 
@@ -615,7 +616,9 @@ namespace CatCursor.Assistant
             if (verbose) Console.Error.WriteLine("wiki: " + wiki + (string.IsNullOrEmpty(advice) ? "" : "\nadvice: " + advice + (string.IsNullOrEmpty(evidence) ? "" : "\nevidence: " + evidence)));
             if (!string.IsNullOrEmpty(advice))
             {
-                Console.WriteLine(new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "type", "say" }, { "text", advice }, { "seconds", 10 } }));
+                var msg = new Dictionary<string, object> { { "type", "say" }, { "text", advice }, { "seconds", 10 } };
+                if (window != null && window.right > window.left && window.bottom > window.top) msg["target"] = new[] { window.left, window.top, window.right, window.bottom };
+                Console.WriteLine(Json.Serialize(msg));
                 Console.Out.Flush();
             }
             return true;
@@ -634,6 +637,8 @@ namespace CatCursor.Assistant
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr h);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
 
         public static ActiveWindowInfo Read()
         {
@@ -642,6 +647,7 @@ namespace CatCursor.Assistant
             {
                 IntPtr h = GetForegroundWindow();
                 if (h == IntPtr.Zero) return info;
+                if (GetWindowRect(h, out RECT rect)) { info.left = rect.left; info.top = rect.top; info.right = rect.right; info.bottom = rect.bottom; }
                 int len = GetWindowTextLength(h);
                 var sb = new StringBuilder(Math.Max(1, len + 1));
                 GetWindowText(h, sb, sb.Capacity);
