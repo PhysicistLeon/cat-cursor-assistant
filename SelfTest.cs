@@ -35,7 +35,7 @@ namespace CatCursor.Assistant
             {
                 var skills = SkillRegistry.Load(assistantDir);
                 var names = skills.Select(s => s.Name).OrderBy(n => n).ToArray();
-                Check(names.SequenceEqual(new[] { "behavior-rules", "cursor-settings", "pet-appearance", "work-summary" }), "four built-in skills load");
+                Check(names.SequenceEqual(new[] { "behavior-rules", "browseros-neo", "cursor-settings", "pet-appearance", "work-summary" }), "five built-in skills load");
                 Check(skills.All(s => !Regex.IsMatch(s.Body, "[А-Яа-яЁё]")), "skill bodies are English");
                 Skill colors = skills.Single(s => s.Name == "pet-appearance");
                 Check(colors.ReferenceName == "colors.md" && colors.ReferenceBody.Contains("D8392F") && !Regex.IsMatch(colors.ReferenceBody, "[А-Яа-яЁё]"), "color reference loads on demand and is English");
@@ -45,6 +45,7 @@ namespace CatCursor.Assistant
                 Check(SkillRouter.Select("Не мяукай, когда воспроизводится YouTube.", skills, profile).Any(s => s.Name == "behavior-rules"), "router selects behavior rule skill");
                 Check(SkillRouter.Select("Сделай размер сообщений 1.8.", skills, profile).Any(s => s.Name == "cursor-settings"), "router selects settings skill");
                 Check(SkillRouter.Select("Подведи итог дня.", skills, profile).Any(s => s.Name == "work-summary"), "router selects summary skill");
+                Check(SkillRouter.Select("Подключить BrowserOS neo", skills, profile).Any(s => s.Name == "browseros-neo"), "MCP skill routed");
                 Check(SkillRouter.Select("Как меня зовут?", skills, profile).Count == 0, "router loads nothing for unrelated chat");
 
                 string system = PromptAssembler.BuildChat("standard", skills, "Сделай шапочку снова красной.", profile, out List<Skill> loaded);
@@ -148,6 +149,61 @@ namespace CatCursor.Assistant
                 var noScenarios = new ProactiveEngine(noScenariosDir, () => light);
                 noScenarios.Tick(evening, false, m => emitted.Add(m), true);
                 Check(emitted.Count == 0, "engine contains no built-in suggestions without scenario data");
+
+                string normalized, endpointError;
+                Check(Privacy.TryValidateEndpoint("http://127.0.0.1:8080/v1", out normalized, out endpointError) && normalized == "http://127.0.0.1:8080/v1", "privacy allows literal 127.0.0.1 endpoint");
+                Check(Privacy.TryValidateEndpoint("http://[::1]:8080/v1", out normalized, out endpointError) && normalized == "http://[::1]:8080/v1", "privacy allows literal [::1] endpoint");
+                Check(Privacy.TryValidateEndpoint("http://localhost:8080/v1", out normalized, out endpointError) && normalized == "http://127.0.0.1:8080/v1", "privacy normalizes localhost to numeric loopback");
+                Check(Privacy.TryValidateEndpoint("https://127.0.0.1:8443/v1", out normalized, out endpointError) && normalized == "https://127.0.0.1:8443/v1", "privacy allows local https endpoint");
+                string[] blockedUrls = {
+                    "http://192.168.1.10:8080/v1",
+                    "http://example.com/v1",
+                    "http://127.0.0.2:8080/v1",
+                    "http://127.0.0.1.evil.example/v1",
+                    "http://localhost.evil.example/v1",
+                    "http://user:pass@127.0.0.1:8080/v1",
+                    "http://127.0.0.1@evil.example/v1",
+                    "http://[::2]:8080/v1",
+                    "http://127.1:8080/v1",
+                    "file:///C:/secret",
+                    ""
+                };
+                foreach (string blockedUrl in blockedUrls)
+                    Check(!Privacy.TryValidateEndpoint(blockedUrl, out normalized, out endpointError), "privacy blocks endpoint " + (blockedUrl.Length == 0 ? "(empty)" : blockedUrl));
+                using (var handler = Privacy.CreateHandler())
+                    Check(!handler.UseProxy && !handler.AllowAutoRedirect && !handler.UseDefaultCredentials && handler.Credentials == null && !handler.UseCookies, "privacy HTTP handler disables proxy, redirects, credentials and cookies");
+
+                string privacyDir = Path.Combine(assistantDir, "privacy-test");
+                Directory.CreateDirectory(privacyDir);
+                string excludedPath = Privacy.ExcludedAppsPath(privacyDir);
+                File.WriteAllText(excludedPath, "Chrome.EXE\r\n\r\n  notepad  \r\n");
+                var excluded = Privacy.LoadExcludedApps(privacyDir);
+                Check(excluded.Count == 2, "excluded apps file skips blank lines and .exe suffix");
+                Check(Privacy.IsExcludedApp("chrome", excluded) && Privacy.IsExcludedApp("CHROME.exe", excluded) && Privacy.IsExcludedApp("notepad", excluded) && !Privacy.IsExcludedApp("code", excluded), "excluded apps match process basename ignoring case and .exe");
+                var secretWindow = new ActiveWindowInfo { app = "chrome", title = "Secret bank page", left = 10, top = 20, right = 300, bottom = 400 };
+                Check(Privacy.IsExcludedWindow(secretWindow, excluded), "excluded foreground window is detected");
+                var redactedWindow = Privacy.RedactWindow(secretWindow, excluded);
+                Check(redactedWindow.app == "" && redactedWindow.title == "" && redactedWindow.left == 0 && redactedWindow.right == 0, "excluded foreground window is redacted");
+                Check(!Privacy.CanCaptureScreen(true, excluded), "full-desktop screenshot is disabled when exclusions are configured");
+                Check(Privacy.CanCaptureScreen(true, new HashSet<string>()) && !Privacy.CanCaptureScreen(false, new HashSet<string>()), "screenshot follows config when no exclusions are configured");
+                File.WriteAllText(excludedPath, "notepad.exe\n");
+                excluded = Privacy.LoadExcludedApps(privacyDir);
+                Check(!Privacy.IsExcludedApp("chrome", excluded) && Privacy.IsExcludedApp("notepad", excluded), "excluded apps reload live when the file changes");
+                Check(Privacy.FilterExcludedMentions("notepad secret\nkeep this", excluded).Contains("keep this") && !Privacy.FilterExcludedMentions("notepad secret\nkeep this", excluded).Contains("notepad"), "excluded app mentions are filtered from prompt text");
+
+                File.WriteAllText(excludedPath, "chrome.exe\n");
+                excluded = Privacy.LoadExcludedApps(privacyDir);
+                string privacyActivityDir = Path.Combine(privacyDir, "activity");
+                Directory.CreateDirectory(privacyActivityDir);
+                File.WriteAllText(Path.Combine(privacyActivityDir, "2026-12-28.jsonl"),
+                    "{\"start\":\"2026-12-28T10:00:00\",\"end\":\"2026-12-28T10:05:00\",\"app\":\"chrome\",\"title\":\"Secret bank page\"}\n" +
+                    "{\"start\":\"2026-12-28T10:05:00\",\"end\":\"2026-12-28T10:10:00\",\"app\":\"notepad\",\"title\":\"notes\"}\n");
+                string activityContext = Program.ReadTodayActivity(privacyActivityDir, new DateTime(2026, 12, 28, 11, 0, 0), excluded);
+                Check(activityContext.Contains("notepad") && !activityContext.Contains("chrome") && !activityContext.Contains("Secret"), "excluded foreground app is removed from prompt activity context");
+                string blockedPost = Program.PostChat(new Config { url = "http://example.com/v1" }, "system", "user", 16, 0, privacyDir, "denied-test");
+                Check(string.IsNullOrEmpty(blockedPost), "post chat refuses non-local inference endpoint");
+                var deniedReply = Program.AskLlm(new Config { url = "http://example.com/v1" }, "Привет", false, privacyActivityDir, privacyDir, null);
+                Check(deniedReply != null && deniedReply.Text.Contains("127.0.0.1") && deniedReply.Text.Contains("приватности"), "chat explains local-only privacy denial");
             }
             finally
             {

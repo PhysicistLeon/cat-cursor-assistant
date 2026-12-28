@@ -17,6 +17,7 @@
     <EmbeddedResource Include="Skills\Builtin\behavior-rules\SKILL.md" LogicalName="Skills.Builtin.behavior-rules.SKILL.md" />
     <EmbeddedResource Include="Skills\Builtin\cursor-settings\SKILL.md" LogicalName="Skills.Builtin.cursor-settings.SKILL.md" />
     <EmbeddedResource Include="Skills\Builtin\work-summary\SKILL.md" LogicalName="Skills.Builtin.work-summary.SKILL.md" />
+    <EmbeddedResource Include="Skills\Builtin\browseros-neo\SKILL.md" LogicalName="Skills.Builtin.browseros-neo.SKILL.md" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="System.Net.Http" />
     <Reference Include="System.Drawing" />

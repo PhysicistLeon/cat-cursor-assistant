@@ -6,8 +6,6 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -111,6 +109,13 @@ namespace CatCursor.Assistant
             try { Directory.CreateDirectory(cfg.wiki); Directory.CreateDirectory(activityDir); } catch { }
             if (benchmark)
             {
+                string normalizedBaseUrl, endpointError;
+                if (!Privacy.TryValidateEndpoint(cfg.url, out normalizedBaseUrl, out endpointError))
+                {
+                    Log(assistantDir, "benchmark denied by privacy gate: " + endpointError);
+                    Console.Error.WriteLine("Privacy gate: " + endpointError);
+                    return 2;
+                }
                 ModelProfile measured = ModelProfileStore.Benchmark(cfg, assistantDir);
                 Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "modelKey", measured.modelKey }, { "promptPack", measured.promptPack }, { "scores", measured.scores }, { "source", measured.source } }));
                 return 0;
@@ -149,10 +154,12 @@ namespace CatCursor.Assistant
                 if (now - lastPoll > TimeSpan.FromSeconds(once ? 0.25 : 1))
                 {
                     lastPoll = now;
-                    var seen = ActiveWindow.Read();
+                    var excludedApps = Privacy.LoadExcludedApps(assistantDir);
+                    if (excludedApps.Count > 0) pending.RemoveAll(iv => Privacy.IsExcludedApp(iv.app, excludedApps));
+                    var seen = Privacy.RedactWindow(ActiveWindow.Read(), excludedApps);
                     if (!seen.Same(current))
                     {
-                        if (currentStart != DateTime.MinValue && (!string.IsNullOrEmpty(current.app) || !string.IsNullOrEmpty(current.title)))
+                        if (currentStart != DateTime.MinValue && !Privacy.IsExcludedApp(current.app, excludedApps) && (!string.IsNullOrEmpty(current.app) || !string.IsNullOrEmpty(current.title)))
                         {
                             var iv = new Interval { start = currentStart, end = now, app = current.app, title = current.title };
                             pending.Add(iv); WriteActivity(activityDir, iv);
@@ -171,9 +178,12 @@ namespace CatCursor.Assistant
                 if (cfg.local && loadGate.AllowsRequest && now >= nextProfileBenchmark)
                 {
                     nextProfileBenchmark = now.AddMinutes(1);
-                    ModelProfile currentProfile = ModelProfileStore.Resolve(cfg, assistantDir, false);
-                    if (ModelProfileStore.ShouldReBenchmark(currentProfile, loadGate.AllowsRequest))
-                        ModelProfileStore.TryBenchmarkLocal(cfg, assistantDir, loadGate);
+                    if (Privacy.TryValidateEndpoint(cfg.url, out _, out _))
+                    {
+                        ModelProfile currentProfile = ModelProfileStore.Resolve(cfg, assistantDir, false);
+                        if (ModelProfileStore.ShouldReBenchmark(currentProfile, loadGate.AllowsRequest))
+                            ModelProfileStore.TryBenchmarkLocal(cfg, assistantDir, loadGate);
+                    }
                 }
                 var heldAsks = new List<Dictionary<string, object>>(); bool handledAsk = false;
                 Dictionary<string, object> command;
@@ -198,6 +208,9 @@ namespace CatCursor.Assistant
                 if (ready && !loadGate.AllowsRequest) { nextAnalyze = now.AddSeconds(5); ready = false; }
                 if (ready)
                 {
+                    var excludedApps = Privacy.LoadExcludedApps(assistantDir);
+                    if (excludedApps.Count > 0) pending.RemoveAll(iv => Privacy.IsExcludedApp(iv.app, excludedApps));
+                    if (Privacy.IsExcludedApp(current.app, excludedApps)) current = new ActiveWindowInfo();
                     if (currentStart != DateTime.MinValue && (!string.IsNullOrEmpty(current.app) || !string.IsNullOrEmpty(current.title)))
                     {
                         var iv = new Interval { start = currentStart, end = now, app = current.app, title = current.title };
@@ -299,7 +312,7 @@ namespace CatCursor.Assistant
             }
             if (type == "history")
             {
-                string hist = ReadRecentAdvice(assistantDir);
+                string hist = ReadRecentAdvice(assistantDir, Privacy.LoadExcludedApps(assistantDir));
                 Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "type", "answer" }, { "text", "Советы питомца за сегодня:\n\n" + hist } }));
                 Console.Out.Flush(); return;
             }
@@ -320,7 +333,7 @@ namespace CatCursor.Assistant
             Console.Out.Flush();
         }
 
-        static string ReadTodayActivity(string dir, DateTime now)
+        internal static string ReadTodayActivity(string dir, DateTime now, ICollection<string> excludedApps)
         {
             string file = Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".jsonl");
             if (!File.Exists(file)) return "(log is empty)";
@@ -333,6 +346,7 @@ namespace CatCursor.Assistant
                     var r = Json.Deserialize<Dictionary<string, object>>(line); if (r == null) continue;
                     DateTime a = DateTime.Parse(Convert.ToString(r["start"])); DateTime b = DateTime.Parse(Convert.ToString(r["end"]));
                     string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "unknown");
+                    if (Privacy.IsExcludedApp(app, excludedApps)) continue;
                     if (b <= a) continue; double mins = (b - a).TotalMinutes;
                     if (!totals.ContainsKey(app)) totals[app] = 0; totals[app] += mins;
                     if (a < first) first = a; if (b > last) last = b;
@@ -354,23 +368,23 @@ namespace CatCursor.Assistant
             var payload = new Dictionary<string, object> { { "model", cfg.model }, { "messages", messages }, { "max_tokens", maxTokens }, { "temperature", temperature } };
             try
             {
-                using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(180) })
+                int statusCode; string text, error;
+                if (!Privacy.SendJson(cfg.url, Json.Serialize(payload), cfg.apiKey, out statusCode, out text, out error))
                 {
-                    if (!string.IsNullOrEmpty(cfg.apiKey)) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", cfg.apiKey);
-                    var response = http.PostAsync((cfg.url ?? "").TrimEnd('/') + "/chat/completions", new StringContent(Json.Serialize(payload), Encoding.UTF8, "application/json")).Result;
-                    string text = response.Content.ReadAsStringAsync().Result;
-                    if (!response.IsSuccessStatusCode) { Log(assistantDir, label + " failed HTTP " + (int)response.StatusCode + ": " + Truncate(text, 200)); return ""; }
-                    var message = Json.Deserialize<Dictionary<string, object>>(text);
-                    var choices = message.ContainsKey("choices") ? message["choices"] as System.Collections.IList : null;
-                    var choice = choices != null && choices.Count > 0 ? choices[0] as Dictionary<string, object> : null;
-                    var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
-                    return dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
+                    Log(assistantDir, label + " denied or failed: " + error);
+                    return "";
                 }
+                if (statusCode < 200 || statusCode >= 300) { Log(assistantDir, label + " failed HTTP " + statusCode + ": " + Truncate(text, 200)); return ""; }
+                var message = Json.Deserialize<Dictionary<string, object>>(text);
+                var choices = message.ContainsKey("choices") ? message["choices"] as System.Collections.IList : null;
+                var choice = choices != null && choices.Count > 0 ? choices[0] as Dictionary<string, object> : null;
+                var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
+                return dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
             }
             catch (Exception e) { Log(assistantDir, label + " failed: " + e.GetType().Name + ": " + e.Message); return ""; }
         }
 
-        static string ReadRecentAdvice(string assistantDir)
+        static string ReadRecentAdvice(string assistantDir, ICollection<string> excludedApps)
         {
             try
             {
@@ -391,12 +405,14 @@ namespace CatCursor.Assistant
                         string app = Convert.ToString(d.ContainsKey("app") ? d["app"] : "");
                         string title = Convert.ToString(d.ContainsKey("title") ? d["title"] : "");
                         string evidence = Convert.ToString(d.ContainsKey("evidence") ? d["evidence"] : "");
+                        if (Privacy.IsExcludedApp(app, excludedApps)) continue;
                         entries.Add("- " + t + " " + a + " (window: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; evidence: " + evidence) + ")");
                     }
                     catch { entries.Add("- " + l); }
                 }
                 if (entries.Count == 0) return "(no advice today)";
-                return string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15)));
+                string filtered = Privacy.FilterExcludedMentions(string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15))), excludedApps);
+                return string.IsNullOrWhiteSpace(filtered) ? "(no advice today)" : filtered;
             }
             catch { return "(advice history unavailable)"; }
         }
@@ -470,18 +486,30 @@ namespace CatCursor.Assistant
             catch { return false; }
         }
 
-        static AssistantReply AskLlm(Config cfg, string question, bool summary, string activityDir, string assistantDir, object state)
+        internal static AssistantReply AskLlm(Config cfg, string question, bool summary, string activityDir, string assistantDir, object state)
         {
+            string normalizedBaseUrl, endpointError;
+            if (!Privacy.TryValidateEndpoint(cfg.url, out normalizedBaseUrl, out endpointError))
+            {
+                Log(assistantDir, "LLM request denied by privacy gate: " + endpointError);
+                return new AssistantReply { Text = Privacy.ChatDenialMessage(endpointError) };
+            }
             DateTime now = DateTime.Now;
-            var aw = ActiveWindow.Read(); bool audio = AudioActivity.IsProcessPlaying(aw.app);
+            var excludedApps = Privacy.LoadExcludedApps(assistantDir);
+            var window = ActiveWindow.Read();
+            bool windowExcluded = Privacy.IsExcludedWindow(window, excludedApps);
+            var aw = windowExcluded ? new ActiveWindowInfo() : window;
+            bool audio = !windowExcluded && AudioActivity.IsProcessPlaying(aw.app);
             var skills = SkillRegistry.Load(assistantDir);
             ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, true);
-            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n"
-                + "Current window: app=\"" + aw.app + "\", title=\"" + aw.title + "\", audioPlaying=" + audio.ToString().ToLowerInvariant() + ".\n";
-            string memory = ReadMemory(cfg.wiki);
-            string recentAdvice = ReadRecentAdvice(assistantDir);
-            string chat = ReadChatHistory(assistantDir);
-            string activity = ReadTodayActivity(activityDir, now);
+            string windowFact = windowExcluded
+                ? "Current window: hidden by excluded-apps privacy settings.\n"
+                : "Current window: app=\"" + aw.app + "\", title=\"" + aw.title + "\", audioPlaying=" + audio.ToString().ToLowerInvariant() + ".\n";
+            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n" + windowFact;
+            string memory = Privacy.FilterExcludedMentions(ReadMemory(cfg.wiki), excludedApps);
+            string recentAdvice = ReadRecentAdvice(assistantDir, excludedApps);
+            string chat = Privacy.FilterExcludedMentions(ReadChatHistory(assistantDir), excludedApps);
+            string activity = ReadTodayActivity(activityDir, now, excludedApps);
             string stateText = state == null ? "(no data)" : Json.Serialize(state);
             string context = facts + "\nCurrent application state (JSON):\n" + stateText
                 + "\n\nRecent pet advice:\n" + recentAdvice
@@ -612,40 +640,43 @@ namespace CatCursor.Assistant
 
         static bool Analyze(Config cfg, List<Interval> activity, string assistantDir, bool verbose)
         {
-            string activityText = ReadActivities(activity);
-            string memory = ReadMemory(cfg.wiki);
-            DateTime now = DateTime.Now;
-            DateTime first = activity.Count > 0 ? activity[0].start : now;
-            double observedMinutes = activity.Sum(iv => Math.Max(0.1, (iv.end - iv.start).TotalMinutes));
-            string shot = cfg.screenshots ? CaptureScreen() : null;
-            var currentWindow = ActiveWindow.Read();
-            string url = (cfg.url ?? "").TrimEnd('/') + "/chat/completions";
-            string lastError = "";
-            using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(180) })
+            string normalizedBaseUrl, endpointError;
+            if (!Privacy.TryValidateEndpoint(cfg.url, out normalizedBaseUrl, out endpointError))
             {
-                if (!string.IsNullOrEmpty(cfg.apiKey)) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", cfg.apiKey);
-                for (int attempt = 0; attempt < 2; attempt++)
+                Log(assistantDir, "analyze denied by privacy gate: " + endpointError);
+                return false;
+            }
+            var excludedApps = Privacy.LoadExcludedApps(assistantDir);
+            var safeActivity = activity == null ? new List<Interval>() : activity.Where(iv => iv != null && !Privacy.IsExcludedApp(iv.app, excludedApps)).ToList();
+            string activityText = ReadActivities(safeActivity);
+            string memory = Privacy.FilterExcludedMentions(ReadMemory(cfg.wiki), excludedApps);
+            DateTime now = DateTime.Now;
+            DateTime first = safeActivity.Count > 0 ? safeActivity[0].start : now;
+            double observedMinutes = safeActivity.Sum(iv => Math.Max(0.1, (iv.end - iv.start).TotalMinutes));
+            string shot = Privacy.CanCaptureScreen(cfg.screenshots, excludedApps) ? CaptureScreen() : null;
+            var currentWindow = Privacy.RedactWindow(ActiveWindow.Read(), excludedApps);
+            string lastError = "";
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool useImage = attempt == 0 && !string.IsNullOrEmpty(shot);
+                try
                 {
-                    bool useImage = attempt == 0 && !string.IsNullOrEmpty(shot);
-                    try
-                    {
-                        ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, false);
-                        string body = Json.Serialize(BuildPayload(cfg, profile, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
-                        var response = http.PostAsync(url, new StringContent(body, Encoding.UTF8, "application/json")).Result;
-                        string text = response.Content.ReadAsStringAsync().Result;
-                        if (!response.IsSuccessStatusCode) { lastError = "HTTP " + (int)response.StatusCode + ": " + Truncate(text, 300); continue; }
-                        var message = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
-                        var choices = message.ContainsKey("choices") ? message["choices"] as System.Collections.IList : null;
-                        if (choices == null || choices.Count == 0) { lastError = "no choices: " + Truncate(text, 240); continue; }
-                        var choice = choices[0] as Dictionary<string, object>;
-                        var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
-                        string content = dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
-                        if (string.IsNullOrEmpty(content)) { lastError = "empty answer: " + Truncate(text, 240); continue; }
-                        if (!ParseAndStore(cfg, content, assistantDir, verbose, currentWindow)) { lastError = "rejected suspect answer"; continue; }
-                        return true;
-                    }
-                    catch (Exception e) { lastError = e.GetType().Name + ": " + e.Message; }
+                    ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, false);
+                    string body = Json.Serialize(BuildPayload(cfg, profile, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
+                    int statusCode; string text, sendError;
+                    if (!Privacy.SendJson(cfg.url, body, cfg.apiKey, out statusCode, out text, out sendError)) { lastError = sendError; continue; }
+                    if (statusCode < 200 || statusCode >= 300) { lastError = "HTTP " + statusCode + ": " + Truncate(text, 300); continue; }
+                    var message = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+                    var choices = message.ContainsKey("choices") ? message["choices"] as System.Collections.IList : null;
+                    if (choices == null || choices.Count == 0) { lastError = "no choices: " + Truncate(text, 240); continue; }
+                    var choice = choices[0] as Dictionary<string, object>;
+                    var dm = choice != null && choice.ContainsKey("message") ? choice["message"] as Dictionary<string, object> : null;
+                    string content = dm != null && dm.ContainsKey("content") ? dm["content"] as string : null;
+                    if (string.IsNullOrEmpty(content)) { lastError = "empty answer: " + Truncate(text, 240); continue; }
+                    if (!ParseAndStore(cfg, content, assistantDir, verbose, currentWindow)) { lastError = "rejected suspect answer"; continue; }
+                    return true;
                 }
+                catch (Exception e) { lastError = e.GetType().Name + ": " + e.Message; }
             }
             Log(assistantDir, "analyze failed: " + lastError);
             return false;
