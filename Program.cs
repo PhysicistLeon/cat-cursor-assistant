@@ -273,12 +273,23 @@ namespace CatCursor.Assistant
             catch { return fallback; }
         }
 
+        // A workday starts at 05:00 local time: late-night work still belongs to the previous day.
+        const int DayShiftHours = 5;
+        static DateTime DayStart(DateTime now) { var d = now.Date.AddHours(DayShiftHours); return now < d ? d.AddDays(-1) : d; }
+        static string DayKey(DateTime now) => DayStart(now).ToString("yyyy-MM-dd");
+        // Files for the current workday; before 05:00 also the calendar-day file holding legacy early-morning records.
+        static IEnumerable<string> DayKeys(DateTime now)
+        {
+            yield return DayKey(now);
+            if (now.TimeOfDay < TimeSpan.FromHours(DayShiftHours)) yield return now.ToString("yyyy-MM-dd");
+        }
+
         static void WriteActivity(string dir, Interval iv)
         {
             try
             {
                 var rec = new Dictionary<string, object> { { "start", iv.start.ToString("s") }, { "end", iv.end.ToString("s") }, { "app", iv.app }, { "title", iv.title } };
-                File.AppendAllText(Path.Combine(dir, iv.start.ToString("yyyy-MM-dd") + ".jsonl"), Json.Serialize(rec) + "\n", Encoding.UTF8);
+                File.AppendAllText(Path.Combine(dir, DayKey(iv.start) + ".jsonl"), Json.Serialize(rec) + "\n", Encoding.UTF8);
             }
             catch { }
         }
@@ -355,28 +366,35 @@ namespace CatCursor.Assistant
 
         internal static string ReadTodayActivity(string dir, DateTime now, ICollection<string> excludedApps)
         {
-            string file = Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".jsonl");
-            if (!File.Exists(file)) return "(log is empty)";
+            DateTime from = DayStart(now), to = from.AddDays(1);
             var totals = new Dictionary<string, double>(); DateTime first = DateTime.MaxValue, last = DateTime.MinValue;
-            try
+            foreach (string day in new[] { from.ToString("yyyy-MM-dd"), to.ToString("yyyy-MM-dd") })
             {
-                foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                string file = Path.Combine(dir, day + ".jsonl");
+                if (!File.Exists(file)) continue;
+                try
                 {
-                    string line = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(line)) continue;
-                    var r = Json.Deserialize<Dictionary<string, object>>(line); if (r == null) continue;
-                    DateTime a = DateTime.Parse(Convert.ToString(r["start"])); DateTime b = DateTime.Parse(Convert.ToString(r["end"]));
-                    string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "unknown");
-                    if (Privacy.IsExcludedApp(app, excludedApps)) continue;
-                    if (b <= a) continue; double mins = (b - a).TotalMinutes;
-                    if (!totals.ContainsKey(app)) totals[app] = 0; totals[app] += mins;
-                    if (a < first) first = a; if (b > last) last = b;
+                    foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                    {
+                        string line = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(line)) continue;
+                        var r = Json.Deserialize<Dictionary<string, object>>(line); if (r == null) continue;
+                        DateTime a = DateTime.Parse(Convert.ToString(r["start"])); DateTime b = DateTime.Parse(Convert.ToString(r["end"]));
+                        if (a < from || a >= to) continue;
+                        string app = Convert.ToString(r.ContainsKey("app") ? r["app"] : "unknown");
+                        if (Privacy.IsExcludedApp(app, excludedApps)) continue;
+                        if (b <= a) continue; double mins = (b - a).TotalMinutes;
+                        if (!totals.ContainsKey(app)) totals[app] = 0; totals[app] += mins;
+                        if (a < first) first = a; if (b > last) last = b;
+                    }
                 }
+                catch { }
             }
-            catch { }
             if (totals.Count == 0) return "(log is empty)";
             string apps = string.Join(", ", totals.OrderByDescending(x => x.Value).Select(x => x.Key + " — " + x.Value.ToString("0.#") + " min"));
             double total = totals.Values.Sum();
-            return "Observed " + first.ToString("HH:mm") + "–" + last.ToString("HH:mm") + ", total " + total.ToString("0.#") + " min. " + apps + ".";
+            string a1 = first.Date == now.Date ? first.ToString("HH:mm") : first.ToString("yyyy-MM-dd HH:mm");
+            string b1 = last.Date == now.Date ? last.ToString("HH:mm") : last.ToString("yyyy-MM-dd HH:mm");
+            return "Observed " + a1 + "–" + b1 + ", total " + total.ToString("0.#") + " min. " + apps + ".";
         }
 
         internal static string PostChat(Config cfg, string system, string user, int maxTokens, double temperature, string assistantDir, string label)
@@ -408,27 +426,30 @@ namespace CatCursor.Assistant
         {
             try
             {
-                string dir = Path.Combine(assistantDir, "advice"), date = DateTime.Now.ToString("yyyy-MM-dd");
+                string dir = Path.Combine(assistantDir, "advice");
                 if (!Directory.Exists(dir)) return "(no advice today)";
                 var entries = new List<string>();
-                string oldFile = Path.Combine(dir, date + ".log");
-                if (File.Exists(oldFile)) foreach (string l in File.ReadAllLines(oldFile, Encoding.UTF8)) if (!string.IsNullOrWhiteSpace(l)) entries.Add("- " + l.Trim() + " [context not saved]");
-                string file = Path.Combine(dir, date + ".jsonl");
-                if (File.Exists(file)) foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                foreach (string date in DayKeys(DateTime.Now))
                 {
-                    string l = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(l)) continue;
-                    try
+                    string oldFile = Path.Combine(dir, date + ".log");
+                    if (File.Exists(oldFile)) foreach (string l in File.ReadAllLines(oldFile, Encoding.UTF8)) if (!string.IsNullOrWhiteSpace(l)) entries.Add("- " + l.Trim() + " [context not saved]");
+                    string file = Path.Combine(dir, date + ".jsonl");
+                    if (File.Exists(file)) foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
                     {
-                        var d = Json.Deserialize<Dictionary<string, object>>(l); if (d == null) continue;
-                        string t = Convert.ToString(d.ContainsKey("time") ? d["time"] : "");
-                        string a = Convert.ToString(d.ContainsKey("advice") ? d["advice"] : "");
-                        string app = Convert.ToString(d.ContainsKey("app") ? d["app"] : "");
-                        string title = Convert.ToString(d.ContainsKey("title") ? d["title"] : "");
-                        string evidence = Convert.ToString(d.ContainsKey("evidence") ? d["evidence"] : "");
-                        if (Privacy.IsExcludedApp(app, excludedApps)) continue;
-                        entries.Add("- " + t + " " + a + " (window: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; evidence: " + evidence) + ")");
+                        string l = raw.TrimStart('\uFEFF'); if (string.IsNullOrWhiteSpace(l)) continue;
+                        try
+                        {
+                            var d = Json.Deserialize<Dictionary<string, object>>(l); if (d == null) continue;
+                            string t = Convert.ToString(d.ContainsKey("time") ? d["time"] : "");
+                            string a = Convert.ToString(d.ContainsKey("advice") ? d["advice"] : "");
+                            string app = Convert.ToString(d.ContainsKey("app") ? d["app"] : "");
+                            string title = Convert.ToString(d.ContainsKey("title") ? d["title"] : "");
+                            string evidence = Convert.ToString(d.ContainsKey("evidence") ? d["evidence"] : "");
+                            if (Privacy.IsExcludedApp(app, excludedApps)) continue;
+                            entries.Add("- " + t + " " + a + " (window: " + app + " — " + title + (string.IsNullOrWhiteSpace(evidence) ? "" : "; evidence: " + evidence) + ")");
+                        }
+                        catch { entries.Add("- " + l); }
                     }
-                    catch { entries.Add("- " + l); }
                 }
                 if (entries.Count == 0) return "(no advice today)";
                 string filtered = Privacy.FilterExcludedMentions(string.Join("\n", entries.Skip(Math.Max(0, entries.Count - 15))), excludedApps);
@@ -441,12 +462,16 @@ namespace CatCursor.Assistant
         {
             try
             {
-                string dir = Path.Combine(assistantDir, "chat"), file = Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-                if (!File.Exists(file)) return;
+                string dir = Path.Combine(assistantDir, "chat");
                 string archive = Path.Combine(dir, "archive"); Directory.CreateDirectory(archive);
-                string dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + ".log");
-                if (File.Exists(dest)) dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + "-" + Environment.TickCount + ".log");
-                File.Move(file, dest);
+                foreach (string date in DayKeys(DateTime.Now))
+                {
+                    string file = Path.Combine(dir, date + ".log");
+                    if (!File.Exists(file)) continue;
+                    string dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + ".log");
+                    if (File.Exists(dest)) dest = Path.Combine(archive, DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + "-" + Environment.TickCount + ".log");
+                    File.Move(file, dest);
+                }
             }
             catch { }
         }
@@ -455,9 +480,14 @@ namespace CatCursor.Assistant
         {
             try
             {
-                string file = Path.Combine(assistantDir, "chat", DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-                if (!File.Exists(file)) return "(empty)";
-                string text = string.Join("\n", File.ReadAllLines(file, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).Reverse().Take(12).Reverse());
+                var lines = new List<string>();
+                foreach (string date in DayKeys(DateTime.Now))
+                {
+                    string file = Path.Combine(assistantDir, "chat", date + ".log");
+                    if (File.Exists(file)) lines.AddRange(File.ReadAllLines(file, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)));
+                }
+                if (lines.Count == 0) return "(empty)";
+                string text = string.Join("\n", lines.Skip(Math.Max(0, lines.Count - 12)));
                 if (text.Length > 3000) text = text.Substring(text.Length - 3000);
                 return string.IsNullOrEmpty(text) ? "(empty)" : text;
             }
@@ -469,7 +499,7 @@ namespace CatCursor.Assistant
             try
             {
                 string dir = Path.Combine(assistantDir, "chat"); Directory.CreateDirectory(dir);
-                File.AppendAllText(Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd") + ".log"), "[" + DateTime.Now.ToString("HH:mm") + "] " + who + ": " + text.Replace("\r", "").Replace("\n", " ") + "\n", Encoding.UTF8);
+                File.AppendAllText(Path.Combine(dir, DayKey(DateTime.Now) + ".log"), "[" + DateTime.Now.ToString("HH:mm") + "] " + who + ": " + text.Replace("\r", "").Replace("\n", " ") + "\n", Encoding.UTF8);
             }
             catch { }
         }
@@ -525,7 +555,7 @@ namespace CatCursor.Assistant
             string windowFact = windowExcluded
                 ? "Current window: hidden by excluded-apps privacy settings.\n"
                 : "Current window: app=\"" + aw.app + "\", title=\"" + aw.title + "\", audioPlaying=" + audio.ToString().ToLowerInvariant() + ".\n";
-            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n" + windowFact;
+            string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\n" + "The workday for summaries starts at " + DayShiftHours + ":00 local time and is now " + DayKey(now) + ".\n" + windowFact;
             string memory = Privacy.FilterExcludedMentions(ReadMemory(cfg.wiki), excludedApps);
             string recentAdvice = ReadRecentAdvice(assistantDir, excludedApps);
             string chat = Privacy.FilterExcludedMentions(ReadChatHistory(assistantDir), excludedApps);
@@ -768,14 +798,14 @@ namespace CatCursor.Assistant
             try
             {
                 Directory.CreateDirectory(cfg.wiki);
-                string file = Path.Combine(cfg.wiki, DateTime.Now.ToString("yyyy-MM-dd") + ".md");
-                if (!File.Exists(file)) File.WriteAllText(file, "# Дневник помощника — " + DateTime.Now.ToString("yyyy-MM-dd") + "\n\n", Encoding.UTF8);
+                string file = Path.Combine(cfg.wiki, DayKey(DateTime.Now) + ".md");
+                if (!File.Exists(file)) File.WriteAllText(file, "# Дневник помощника — " + DayKey(DateTime.Now) + "\n\n", Encoding.UTF8);
                 File.AppendAllText(file, "## " + DateTime.Now.ToString("HH:mm") + "\n" + wiki + "\n\n", Encoding.UTF8);
                 if (!string.IsNullOrEmpty(advice))
                 {
                     string adir = Path.Combine(assistantDir, "advice"); Directory.CreateDirectory(adir);
                     var rec = new Dictionary<string, object> { { "time", DateTime.Now.ToString("HH:mm") }, { "advice", advice }, { "evidence", evidence }, { "app", window.app }, { "title", window.title }, { "wiki", wiki } };
-                    File.AppendAllText(Path.Combine(adir, DateTime.Now.ToString("yyyy-MM-dd") + ".jsonl"), Json.Serialize(rec) + "\n", new UTF8Encoding(false));
+                    File.AppendAllText(Path.Combine(adir, DayKey(DateTime.Now) + ".jsonl"), Json.Serialize(rec) + "\n", new UTF8Encoding(false));
                 }
             }
             catch { }
