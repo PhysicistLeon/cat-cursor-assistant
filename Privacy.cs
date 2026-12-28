@@ -208,8 +208,7 @@ namespace CatCursor.Assistant
             string path = ExcludedAppsPath(assistantDir);
             try
             {
-                if (!File.Exists(path)) return result;
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
                 using (var reader = new StreamReader(stream, Encoding.UTF8, true))
                 {
                     string line;
@@ -220,13 +219,17 @@ namespace CatCursor.Assistant
                     }
                 }
             }
-            catch (Exception) { }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (IOException) { result.Add("*"); }
+            catch (UnauthorizedAccessException) { result.Add("*"); }
             return result;
         }
 
         public static bool IsExcludedApp(string app, ICollection<string> excludedApps)
         {
             if (excludedApps == null || excludedApps.Count == 0) return false;
+            if (excludedApps.Contains("*")) return true;
             string name = NormalizeAppName(app);
             if (name.Length == 0) return false;
             if (excludedApps.Contains(name)) return true;
@@ -259,6 +262,7 @@ namespace CatCursor.Assistant
         public static string FilterExcludedMentions(string text, ICollection<string> excludedApps)
         {
             if (string.IsNullOrEmpty(text) || excludedApps == null || excludedApps.Count == 0) return text;
+            if (excludedApps.Contains("*")) return "";
             var names = new List<string>();
             foreach (string excluded in excludedApps)
             {

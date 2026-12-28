@@ -179,6 +179,12 @@ namespace CatCursor.Assistant
                 Directory.CreateDirectory(privacyDir);
                 string excludedPath = Privacy.ExcludedAppsPath(privacyDir);
                 File.WriteAllText(excludedPath, "Chrome.EXE\r\n\r\n  notepad  \r\n");
+                using (var locked = File.Open(excludedPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+                {
+                    var closed = Privacy.LoadExcludedApps(privacyDir);
+                    Check(Privacy.IsExcludedApp("anything",closed) && !Privacy.CanCaptureScreen(true,closed) &&
+                        Privacy.FilterExcludedMentions("private",closed) == "", "locked exclusions fail closed");
+                }
                 var excluded = Privacy.LoadExcludedApps(privacyDir);
                 Check(excluded.Count == 2, "excluded apps file skips blank lines and .exe suffix");
                 Check(Privacy.IsExcludedApp("chrome", excluded) && Privacy.IsExcludedApp("CHROME.exe", excluded) && Privacy.IsExcludedApp("notepad", excluded) && !Privacy.IsExcludedApp("code", excluded), "excluded apps match process basename ignoring case and .exe");
