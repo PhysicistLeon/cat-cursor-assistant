@@ -157,8 +157,13 @@ namespace CatCursor.Assistant
                 Check(Privacy.TryValidateEndpoint("http://[::1]:8080/v1", out normalized, out endpointError) && normalized == "http://[::1]:8080/v1", "privacy allows literal [::1] endpoint");
                 Check(Privacy.TryValidateEndpoint("http://localhost:8080/v1", out normalized, out endpointError) && normalized == "http://127.0.0.1:8080/v1", "privacy normalizes localhost to numeric loopback");
                 Check(Privacy.TryValidateEndpoint("https://127.0.0.1:8443/v1", out normalized, out endpointError) && normalized == "https://127.0.0.1:8443/v1", "privacy allows local https endpoint");
+                Check(Privacy.TryValidateEndpoint("http://192.168.1.70:8080/v1", out normalized, out endpointError) && normalized == "http://192.168.1.70:8080/v1", "privacy allows private LAN endpoint");
+                Check(Privacy.TryValidateEndpoint("http://10.0.0.5:8080/v1", out normalized, out endpointError) && Privacy.TryValidateEndpoint("http://172.16.4.2:8080/v1", out normalized, out endpointError) && Privacy.TryValidateEndpoint("http://172.31.255.2:8080/v1", out normalized, out endpointError), "privacy allows RFC1918 LAN endpoints");
                 string[] blockedUrls = {
-                    "http://192.168.1.10:8080/v1",
+                    "http://8.8.8.8:8080/v1",
+                    "http://172.32.0.1:8080/v1",
+                    "http://192.169.1.1:8080/v1",
+                    "http://169.254.1.1:8080/v1",
                     "http://example.com/v1",
                     "http://127.0.0.2:8080/v1",
                     "http://127.0.0.1.evil.example/v1",

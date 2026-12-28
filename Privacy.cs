@@ -85,21 +85,19 @@ namespace CatCursor.Assistant
                 }
                 else host = authority;
             }
-            bool isV4 = string.Equals(host, "127.0.0.1", StringComparison.Ordinal);
-            bool isV6 = string.Equals(host, "[::1]", StringComparison.Ordinal);
             bool isLocalhost = string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
-            if (!isV4 && !isV6 && !isLocalhost)
+            if (!isLocalhost && !IsPrivateLiteralAddress(host))
             {
-                error = "only literal 127.0.0.1, [::1] or localhost is allowed";
+                error = "only loopback or literal private LAN addresses are allowed";
                 return false;
             }
             string parsedHost = uri.Host;
-            bool parsedOk = (isV4 && string.Equals(parsedHost, "127.0.0.1", StringComparison.Ordinal))
-                || (isV6 && (string.Equals(parsedHost, "[::1]", StringComparison.Ordinal) || string.Equals(parsedHost, "::1", StringComparison.Ordinal)))
-                || (isLocalhost && string.Equals(parsedHost, "localhost", StringComparison.OrdinalIgnoreCase));
+            bool parsedOk = isLocalhost
+                ? string.Equals(parsedHost, "localhost", StringComparison.OrdinalIgnoreCase)
+                : string.Equals(parsedHost.Trim('[', ']'), host.Trim('[', ']'), StringComparison.OrdinalIgnoreCase);
             if (!parsedOk)
             {
-                error = "non-canonical loopback host is not allowed";
+                error = "non-canonical local address is not allowed";
                 return false;
             }
             var builder = new UriBuilder(uri);
@@ -108,6 +106,29 @@ namespace CatCursor.Assistant
             builder.Password = "";
             normalizedBaseUrl = builder.Uri.AbsoluteUri.TrimEnd('/');
             return true;
+        }
+
+        static bool IsPrivateLiteralAddress(string host)
+        {
+            string raw = (host ?? "").Trim().Trim('[', ']');
+            if (raw.Length == 0 || raw.IndexOf('%') >= 0) return false;
+            System.Net.IPAddress address;
+            if (!System.Net.IPAddress.TryParse(raw, out address)) return false;
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                string[] parts = raw.Split('.');
+                if (parts.Length != 4 || address.ToString() != raw) return false;
+                byte[] b = address.GetAddressBytes();
+                return (b[0] == 127 && b[1] == 0 && b[2] == 0 && b[3] == 1) || b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+            }
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                if (address.Equals(System.Net.IPAddress.IPv6Loopback)) return true;
+                if (address.IsIPv4MappedToIPv6) return false;
+                byte[] b = address.GetAddressBytes();
+                return b[0] == 0xfc || b[0] == 0xfd;
+            }
+            return false;
         }
 
         static string ExtractAuthority(string absoluteUrl)
