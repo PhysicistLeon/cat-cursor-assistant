@@ -303,6 +303,13 @@ namespace CatCursor.Assistant
         static void HandleCommand(Config cfg, Dictionary<string, object> cmd, string activityDir, string assistantDir, ProactiveEngine proactive)
         {
             string type = cmd.ContainsKey("type") ? cmd["type"] as string : null;
+            if (type == "adviceFeedback")
+            {
+                string feedbackId = cmd.ContainsKey("id") ? Convert.ToString(cmd["id"]) : "";
+                string vote = cmd.ContainsKey("vote") ? Convert.ToString(cmd["vote"]) : "";
+                AdviceFeedback.RecordVote(assistantDir, feedbackId, vote, Privacy.LoadExcludedApps(assistantDir));
+                return;
+            }
             if (type == "choice")
             {
                 string choiceId = cmd.ContainsKey("id") ? Convert.ToString(cmd["id"]) : "";
@@ -663,6 +670,7 @@ namespace CatCursor.Assistant
             var safeActivity = activity == null ? new List<Interval>() : activity.Where(iv => iv != null && !Privacy.IsExcludedApp(iv.app, excludedApps)).ToList();
             string activityText = ReadActivities(safeActivity);
             string memory = Privacy.FilterExcludedMentions(ReadMemory(cfg.wiki), excludedApps);
+            string feedback = AdviceFeedback.BuildPromptBlock(assistantDir, excludedApps);
             DateTime now = DateTime.Now;
             DateTime first = safeActivity.Count > 0 ? safeActivity[0].start : now;
             double observedMinutes = safeActivity.Sum(iv => Math.Max(0.1, (iv.end - iv.start).TotalMinutes));
@@ -675,7 +683,7 @@ namespace CatCursor.Assistant
                 try
                 {
                     ModelProfile profile = ModelProfileStore.Resolve(cfg, assistantDir, false);
-                    string body = Json.Serialize(BuildPayload(cfg, profile, activityText, memory, useImage ? shot : null, now, first, observedMinutes));
+                    string body = Json.Serialize(BuildPayload(cfg, profile, activityText, memory, useImage ? shot : null, now, first, observedMinutes, feedback));
                     int statusCode; string text, sendError;
                     if (!Privacy.SendJson(cfg.url, body, cfg.apiKey, out statusCode, out text, out sendError)) { lastError = sendError; continue; }
                     if (statusCode < 200 || statusCode >= 300) { lastError = "HTTP " + statusCode + ": " + Truncate(text, 300); continue; }
@@ -709,11 +717,12 @@ namespace CatCursor.Assistant
             }
         }
 
-        static Dictionary<string, object> BuildPayload(Config cfg, ModelProfile profile, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes)
+        internal static Dictionary<string, object> BuildPayload(Config cfg, ModelProfile profile, string activity, string memory, string screenshotBase64, DateTime now, DateTime first, double observedMinutes, string feedback = "")
         {
             string system = PromptBook.Get(profile.promptPack, "analyze");
             string facts = "Verified facts from the computer clock:\nNow " + now.ToString("yyyy-MM-dd HH:mm") + ", " + Weekday(now) + ".\nActivity was observed from " + first.ToString("HH:mm") + " to " + now.ToString("HH:mm") + "; the log contains " + observedMinutes.ToString("0.#") + " minutes of activity in total. This is NOT the duration of the whole day.\n";
             string userText = facts + "\nActivity since the last analysis:\n" + activity + "\n\nVerified wiki (facts only):\n" + (string.IsNullOrEmpty(memory) ? "(empty)" : memory);
+            if (!string.IsNullOrWhiteSpace(feedback)) userText += "\n\n" + feedback;
             object userContent;
             if (string.IsNullOrEmpty(screenshotBase64)) userContent = userText;
             else userContent = new object[] {
@@ -736,7 +745,7 @@ namespace CatCursor.Assistant
             return new[] { "полноч", "курант", "шампан", "новогод", "новый год", "канун", "праздник", "часов подряд", "девять часов", "9 часов", "23:0", "00:0" }.Any(l.Contains);
         }
 
-        static bool ParseAndStore(Config cfg, string content, string assistantDir, bool verbose, ActiveWindowInfo window)
+        internal static bool ParseAndStore(Config cfg, string content, string assistantDir, bool verbose, ActiveWindowInfo window)
         {
             string wiki = content.Trim(), advice = "", evidence = "";
             try
@@ -774,6 +783,8 @@ namespace CatCursor.Assistant
             if (!string.IsNullOrEmpty(advice))
             {
                 var msg = new Dictionary<string, object> { { "type", "say" }, { "text", advice }, { "seconds", 10 } };
+                string adviceId = AdviceFeedback.Issue(assistantDir, advice, Privacy.LoadExcludedApps(assistantDir));
+                if (!string.IsNullOrEmpty(adviceId)) { msg["id"] = adviceId; msg["rateable"] = true; }
                 if (window != null && window.right > window.left && window.bottom > window.top) msg["target"] = new[] { window.left, window.top, window.right, window.bottom };
                 Console.WriteLine(Json.Serialize(msg));
                 Console.Out.Flush();

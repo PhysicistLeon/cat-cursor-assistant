@@ -150,6 +150,8 @@ namespace CatCursor.Assistant
                 noScenarios.Tick(evening, false, m => emitted.Add(m), true);
                 Check(emitted.Count == 0, "engine contains no built-in suggestions without scenario data");
 
+                AdviceFeedbackTests.Run(assistantDir, Check);
+
                 string normalized, endpointError;
                 Check(Privacy.TryValidateEndpoint("http://127.0.0.1:8080/v1", out normalized, out endpointError) && normalized == "http://127.0.0.1:8080/v1", "privacy allows literal 127.0.0.1 endpoint");
                 Check(Privacy.TryValidateEndpoint("http://[::1]:8080/v1", out normalized, out endpointError) && normalized == "http://[::1]:8080/v1", "privacy allows literal [::1] endpoint");
